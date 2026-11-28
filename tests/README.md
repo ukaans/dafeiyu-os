@@ -163,7 +163,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1 -Intrusive
 | 编号 | 查什么 |
 |---|---|
 | RES-001 | `wheel.log` / `dsh-run.log` **有 256KB 轮转**（查写入方代码里的阈值 + `FileMove`/`Move-Item` 改名，不只看尺寸）+ 未超 1MB |
-| RES-002 | 有上限的 4 份日志未超限 |
+| RES-002 | 有上限的 5 份日志未超限（2026-11-29 加 `dock-add-host.log`） |
 | RES-003 | 安装目录 `.bak` 堆积情况（`layout.bak`/`hidden.bak` 是 `--selftest` 的功能文件，不算堆积） |
 | RES-004 | `launch-queue.txt` 无残留（有残留=点了图标没反应） |
 | RES-005 | 数据落盘用 tmp + 原子覆盖（hw / wx / 代理侧 todo、todo-data、dock 六处，**外加 `dock-add-host.ps1` 的 `dock.txt` / `dock-add.state`**）。宿主那侧 2026-11-28 才补：它原来 `WriteAllLines` 直写，而 `dock.txt` 每次 `/dock.js` 都被读、`/launchpath.gif` 的白名单也读它 —— 静态四条（有 `Write-Atomic`、里面是 `Move-Item -Force`、不再 `WriteAllLines($dock)`、不再 `WriteAllText($state)`）+ 活体（把 `Write-Atomic` 取出来在临时目录真跑：内容换掉、不留 `.tmp`、目标不存在时也建得出来） |
@@ -181,10 +181,10 @@ powershell -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1 -Intrusive
 | RES-017 | **审计轮转互斥**：`audit.log` 的 AHK 与代理两个轮转者必须共用 `Global\DesktopPage_audit` 命名互斥体，`WaitForSingleObject` / `WaitOne(250)` 抢到锁后**复检真实尺寸**再改名；抢不到就跳过本轮。否则两端同时越过 2MB 时，后一个会把 `.1` 覆盖成刚建的小文件，前一个 2MB 历史丢失（2026-11-11 修） |
 | RES-018 | **AHK 滚动写入有 64KB 上限；桥日志改名成功才截空**：`AgentScroll` 追加前必须 `FileGetSize(SCROLL_FILE) > 65536` 先截空（读取方 1MB 兜底是第二道，不是唯一一道）；`wheel-bridge.ps1` 的 `Log()` 不许再 `File.Copy` + 截空，必须 `File.Replace` / `File.Move` 成功后才 `WriteAllText(empty)`（2026-11-11 修） |
 | RES-019 | **代理重启只有一个动手者**：`agent-watch.ps1`（5s 一轮）与 `ensure-all.ps1`（2min 一轮）原来都会 `taskkill` + 重新拉起代理，2026-11-14 21:39~22:06 两者交替动手把重启打成了风暴（`watch: restart FAILED` 与 `ensure: agent restart FAILED` 混着出现）。现在唯一权威是看门狗：`ensure-all.ps1` 只在 `-not (ProcAlive $agentPid)`（进程根本不在）时补起一个并记 `ensure: agent missing … started`，「在但不健康」只记 `ensure: agent alive but unhealthy …, left to watch`、**不许再 `taskkill`**；静态同时咬住看门狗仍保留 `taskkill.exe /PID $pid2` 与 `watch: restart ` 结论行，防止收敛过头变成两边都不动手（2026-11-15 收敛） |
-| RES-020 | **采样进程看护（`ensure-all` 3b 段）**：表驱动管两个采样进程（2026-11-26 从「只管 wxmon」扩到 `wxmon` + `hwmon`）。静态咬住「`wxmon` 阈值 900s（300s×3）/ `hwmon` 阈值 180s（2s×90）」「两个心跳文件都要看」「卡死留痕」「复核后心跳前进就放走」；再在沙箱里用桩函数跑三形态 —— 两个 pid 都缺失时各补起一次、只有 `wxmon` 心跳 2000s 前时只重拉它（`hwmon` 心跳新鲜不许被杀）、两个都新鲜时**零动作**（段里的 `taskkill` 打的是真实探测过不存在的 pid）。这条段 2026-11-24 加上时只有手测证据 |
+| RES-020 | **采样进程看护（`ensure-all` 3b 段）**：表驱动管两个采样进程（2026-11-26 从「只管 wxmon」扩到 `wxmon` + `hwmon`）。静态咬住「`wxmon` 阈值 900s（300s×3）/ `hwmon` 阈值 180s（2s×90）」「两个心跳文件都要看」「卡死留痕」「复核后心跳前进就放走」；再在沙箱里用桩函数跑三形态 —— 两个 pid 都缺失时各补起一次、只有 `wxmon` 心跳 2000s 前时只重拉它（`hwmon` 心跳新鲜不许被杀）、两个都新鲜时**零动作**（段里的 `taskkill` 打的是真实探测过不存在的 pid）。这条段 2026-11-24 加上时只有手测证据。**2026-11-29 再补三条**：`verify.ps1` 的采样自检里两个阈值必须与 `ensure-all` 逐字一致（180 / 900 —— 同一常量写两处是本仓库的老病，改一处忘另一处会让自检按旧阈值放过真卡死），且它必须看心跳文件（只判 pid 会放过「进程在但不动」） |
 | RES-021 | **睡眠恢复后采样不拖延**：`wxmon` 主循环不许再 `Start-Sleep -Seconds $Interval`（系统睡眠会冻结它，醒来后仍要睡完剩余时间），必须按墙钟算 `$deadline = (Get-Date).AddSeconds($Interval)` 并 5 秒粒度轮询、睡过头记 `wake gap`；`hwmon`（2s 一轮）不许跟着改 |
 | RES-022 | **代理看护的行为级护栏（`ensure-all` 代理段）**：`RES-019` 只做静态文本断言，能在 `elseif (-not (AgentHealthy))` 分支里塞一句 `StartHidden` 而不被它发现（文本上仍然没有 `taskkill`、`left to watch` 也还在），行为却变回「每 2 分钟拉起一个新代理」。这条把代理段取到沙箱、用桩函数跑三形态：pid 不在 → 恰好补起一次；pid 在但不健康 → 只记 `left to watch`、**不许拉也不许杀**；pid 在且健康 → 一个动作一行日志都不许有 |
-| RES-023 | **快捷启动栏宿主有看护（`ensure-all` 4b 段）**：`dock-add-host.ps1` 原来只在登录时被拉起一次、之后没人管，挂了的表现是「点＋没反应」（代理只写 `dock-add.trigger`），而那条 trigger 会一直留着、下次登录自己弹框。要求和 `dock-add-host.ps1` 里新建互斥体时用的名字**逐字一致**（错一个字符就变成每 2 分钟拉一个立刻退出的进程，而日志看起来很像是它在自愈），只按互斥体判活（扫命令行会被探针命令误匹配）；**三处**（宿主 / `ensure-all` / `verify.ps1`）的互斥体名必须逐字一致 —— 只改前两处、漏了自检，自检就永远报「宿主没在跑」（那是 info，不挡退出码，慢慢就没人信了）；沙箱两形态：互斥体在 → 零动作、不在 → 恰好拉起一次 |
+| RES-023 | **快捷启动栏宿主有看护（`ensure-all` 4b 段）**：`dock-add-host.ps1` 原来只在登录时被拉起一次、之后没人管，挂了的表现是「点＋没反应」（代理只写 `dock-add.trigger`），而那条 trigger 会一直留着、下次登录自己弹框。要求和 `dock-add-host.ps1` 里新建互斥体时用的名字**逐字一致**（错一个字符就变成每 2 分钟拉一个立刻退出的进程，而日志看起来很像是它在自愈），只按互斥体判活（扫命令行会被探针命令误匹配）；**三处**（宿主 / `ensure-all` / `verify.ps1`）的互斥体名必须逐字一致 —— 只改前两处、漏了自检，自检就永远报「宿主没在跑」（那是 info，不挡退出码，慢慢就没人信了）；沙箱两形态：互斥体在 → 零动作、不在 → 恰好拉起一次。**2026-11-29 补 6 条**（宿主自己写日志）：日志必须落在安装目录的 `dock-add-host.log`、必须有 `Log()` 函数、`Add-Type` 失败与启动成功都要留痕（前者是「起来就退」最常见的一种，缺它就只看到 `ensure-all` 每 2 分钟拉一次）、超 256KB 必须**改名成 `.1`** 而不是截空（截空会把唯一的历史抹掉） |
 
 ### 60-data · 数据完整性（9 条）
 | 编号 | 查什么 |

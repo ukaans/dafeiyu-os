@@ -95,6 +95,7 @@ Test-Case RES-002 '健壮' '有上限的日志未超限' medium {
             @{ File = 'dsh-agent.log'; Limit = 262144 }
             @{ File = 'agent-watch.log'; Limit = 262144 }
             @{ File = 'ensure-all.log'; Limit = 262144 }
+            @{ File = 'dock-add-host.log'; Limit = 262144 }
             @{ File = 'audit.log'; Limit = 2097152 }
         )) {
         $sz = Res-Size (Join-Path $inst $c.File)
@@ -908,6 +909,14 @@ Test-Case RES-020 '健壮' '采样进程看护：缺失才补、心跳老了才�
     if ($seg -notmatch "' hung \(no heartbeat '") { throw '采样段卡死时没留痕（事后不知道它被谁杀过）' }
     if ($seg -notmatch 'heartbeat refreshed') { throw '采样段没有「复核后心跳前进了就放走」的分支（机器刚唤醒时心跳本来就是旧的，照旧杀会误杀正在跑的采样）' }
 
+    # 阈值还有一个副本在 verify.ps1（人手跑自检时要能看见这两个采样进程）。两处必须同源 ——
+    # 同一常量写两处是本仓库的老病（端口写过九处、summon 命令表写过四处）：改了一处忘了另一处，
+    # 自检要么按旧阈值放过真卡死，要么按新阈值把正常的一轮当成卡死。
+    $vrf = Read-Raw (Join-Path $root 'verify.ps1')
+    if ($vrf -notmatch '@\{ Name = ''hwmon''; Limit = 180 \}') { throw 'verify.ps1 的采样自检里 hwmon 阈值不是 180s（与 ensure-all 的 180s 必须一致）' }
+    if ($vrf -notmatch '@\{ Name = ''wxmon''; Limit = 900 \}') { throw 'verify.ps1 的采样自检里 wxmon 阈值不是 900s（与 ensure-all 的 900s 必须一致）' }
+    if ($vrf -notmatch [regex]::Escape('$nm + ''.hb''')) { throw 'verify.ps1 的采样自检没看心跳文件（只判 pid 会放过「进程在但不动」）' }
+
     # 心跳必须是 tmp + 原子覆盖：直接 WriteAllText 会让读到空文件的 ensure-all 判错
     if ($wx -notmatch "WriteAllText\(\`$hbFile \+ '\.tmp'") { throw 'wxmon 的心跳不是先写 .tmp' }
     if ($wx -notmatch "Move-Item -LiteralPath \(\`$hbFile \+ '\.tmp'") { throw 'wxmon 的心跳没有原子覆盖（Move-Item -Force）' }
@@ -1103,6 +1112,18 @@ Test-Case RES-023 '健壮' '快捷启动栏宿主有看护：互斥体不在就�
     if ($seg -notmatch 'dock-add-host\.ps1') { throw '看护段没有指向 dock-add-host.ps1' }
     if ($seg -notmatch "dock-add-host missing") { throw '拉起宿主时没有留痕（事后不知道它被谁拉起来过）' }
     if ($seg -notmatch 'StartHidden') { throw '看护段没有真正拉起宿主（只记日志不补）' }
+
+    # 宿主挂了原本零痕迹（没有 pid、没有心跳、没有日志），只能翻 ensure-all.log 反推它被补起过。
+    # 2026-11-29 起它自己写 dock-add-host.log —— 下面几条咬住「看得见」这件事本身：
+    # 文件落在安装目录、Add-Type 失败（最常见的「起来就退」）要留痕、超限要改名而不是截空。
+    if ($host_ -notmatch '\$logFile\s*=\s*Join-Path\s+\$root\s+''dock-add-host\.log''') {
+        throw 'dock-add-host.ps1 没有把日志落到安装目录的 dock-add-host.log（挂了就又回到零痕迹）'
+    }
+    if ($host_ -notmatch 'function Log\(') { throw 'dock-add-host.ps1 没有 Log() 函数' }
+    if ($host_ -notmatch 'Add-Type FAILED') { throw 'Add-Type 失败时没留痕 —— 那正是「起来就退」最常见的一种，缺它就只看到 ensure-all 每 2 分钟拉一次' }
+    if ($host_ -notmatch 'host: start pid=') { throw '启动成功没留痕（看不出它到底起来过没有）' }
+    if ($host_ -notmatch '256KB') { throw '宿主日志没有尺寸阈值（常驻进程的日志会无限长大）' }
+    if ($host_ -notmatch 'Move-Item[^\r\n]*\$logFile[^\r\n]*\.1') { throw '宿主日志超限时没有改名成 .1（截空会把唯一的历史抹掉）' }
 
     # 第三个地方也写着这个互斥体名：verify.ps1（自检里判「宿主在不在」）。三处必须逐字一致 ——
     # 只改宿主与巡检、漏了自检，自检就永远报「宿主没在跑」（那是 info，不挡退出码，慢慢就没人信了）。

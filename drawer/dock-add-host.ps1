@@ -6,16 +6,40 @@ $trigger = Join-Path $root 'dock-add.trigger'
 $state = Join-Path $root 'dock-add.state'
 $dock = Join-Path $root 'dock.txt'
 $tsv = Join-Path $root 'items.tsv'
+$logFile = Join-Path $root 'dock-add-host.log'
+
+# 为什么它要写日志：本进程由 start-all.vbs 拉起、由 ensure-all 第 4b 段按互斥体看护，但它挂了
+# **不留任何痕迹**（没有 pid、没有心跳、没有其它日志）—— 用户看到的现象只是「点＋没反应」，
+# 排查时只能翻 ensure-all.log 里那句 `dock-add-host missing (mutex down), started` 反推，
+# 看不出它到底是没起来、还是起来了在 Add-Type 那一步就退。这里只记事件（起/退/弹框/加了几项），
+# 一行一个，不当调试日志用。
+function Log([string]$msg) {
+    # 与 dsh-agent / agent-watch 同一范式：超过 256KB 先改名成 .1。
+    # **改名成功才轮转**（Move 失败就继续往老文件追加）—— 不能为了腾地方把唯一的历史抹掉。
+    try {
+        if ((Test-Path $logFile) -and ((Get-Item $logFile).Length -gt 256KB)) {
+            Move-Item -LiteralPath $logFile -Destination ($logFile + '.1') -Force
+        }
+    } catch { }
+    try {
+        [System.IO.File]::AppendAllText($logFile, ((Get-Date).ToString('MM-dd HH:mm:ss') + '  ' + $msg + [string][char]13 + [string][char]10), (New-Object System.Text.UTF8Encoding($false)))
+    } catch { }
+}
 
 try {
     $mtx = New-Object System.Threading.Mutex($false, 'Global\DesktopPage_dockpick')
-    if (-not $mtx.WaitOne(0)) { exit 0 }
-} catch { }
+    if (-not $mtx.WaitOne(0)) { Log ('host: already running, exit (pid=' + $PID + ')'); exit 0 }
+} catch { Log ('host: mutex FAILED: ' + $_.Exception.Message) }
 
 try {
     Add-Type -AssemblyName System.Windows.Forms
     Add-Type -AssemblyName System.Drawing
-} catch { exit 1 }
+} catch {
+    # 「起来就退」最常见的一种：低完整性级别 / 缺 .NET 组件时装不上 WinForms。
+    Log ('host: Add-Type FAILED, exit 1: ' + $_.Exception.Message)
+    exit 1
+}
+Log ('host: start pid=' + $PID)
 
 function Write-Atomic([string]$path, [string]$text) {
     # tmp + Move-Item 覆盖（与代理的 Save-Dock / hwmon 同一范式）。
@@ -60,13 +84,18 @@ function Add-Paths([string[]]$paths) {
     $sb = New-Object System.Text.StringBuilder
     foreach ($r in $rows) { [void]$sb.AppendLine($r) }
     try { Write-Atomic $dock $sb.ToString() } catch { }
+    Log ('host: dock now ' + $rows.Count + ' item(s)')
 }
+
+# 兜底：任何没被下面 try/catch 吃掉的终止错误，先留一行痕迹再退（原来退出时零日志）。
+trap { Log ('host: died, exit 1: ' + $_.Exception.Message); exit 1 }
 
 while ($true) {
     Start-Sleep -Milliseconds 120
     if (-not (Test-Path $trigger)) { continue }
     try { Remove-Item $trigger -Force } catch { continue }
     Set-State 'open'
+    Log 'host: picker open'
     try {
         $dlg = New-Object System.Windows.Forms.OpenFileDialog
         $dlg.Title = '选择要加入快捷启动栏的程序（可多选，最多 6 个）'
@@ -89,8 +118,13 @@ while ($true) {
         $owner.Close()
         $dlg.Dispose()
         if ($res -eq [System.Windows.Forms.DialogResult]::OK -and $picked.Count -gt 0) {
+            Log ('host: picked ' + $picked.Count + ' path(s)')
             Add-Paths $picked
+        } else {
+            Log 'host: picker cancelled'
         }
-    } catch { }
+    } catch {
+        Log ('host: picker FAILED: ' + $_.Exception.Message)
+    }
     Set-State 'idle'
 }

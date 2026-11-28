@@ -118,6 +118,49 @@ if ($dockMtx) {
     }
 }
 
+Write-Host "== 采样进程（hwmon / wxmon）"
+# 这两个进程各自每轮写一份数据（hwmon 2 秒、wxmon 300 秒），并刷自己的 *.hb 心跳。
+# 判活必须看心跳、不能只看 pid：2026-11-24 wxmon 卡在 DNS 解析上 12 小时 —— 进程一直在、
+# wxmon.log 停在原地、wx-data.js 冻在最后一帧，pid 判活完全看不出来（那次只有 RES-009 报了）。
+# 宽限两档：
+#   ① 机器开机不足 900 秒 → 只记 info。睡眠会冻结 Start-Sleep 的计时（2026-11-25 实测：
+#      醒来后还要把剩余 300 秒睡完），刚唤醒时心跳必然很老，按秒判是假红制造机。
+#   ② 心跳过期但不超过「阈值 + 900 秒」→ 只记 info。ensure-all 每 2 分钟一轮，会「心跳老化
+#      → 复核 → 定点杀 → 当场重拉」，刚过期的那一刻正是它在干活的时候。
+# 超过两档才 FAIL：那时自愈也已经失败了（与游戏守卫那段同一个理由）。
+$bootAge = -1
+try { $bootAge = [int]((Get-Date) - (Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime).TotalSeconds } catch { $bootAge = -1 }
+foreach ($smp in @(
+        @{ Name = 'hwmon'; Limit = 180 }
+        @{ Name = 'wxmon'; Limit = 900 }
+    )) {
+    $nm = $smp.Name
+    $lim = [int]$smp.Limit
+    $spid = Read-Pid (Join-Path $InstallDir ($nm + '.pid'))
+    $alive = ($spid -gt 0 -and [bool](Get-Process -Id $spid -ErrorAction SilentlyContinue))
+    $beatF = Join-Path $InstallDir ($nm + '.hb')
+    $age = -1
+    if (Test-Path $beatF) { try { $age = [int]((Get-Date) - (Get-Item $beatF).LastWriteTime).TotalSeconds } catch { $age = -1 } }
+    if ($alive -and $age -ge 0 -and $age -le $lim) {
+        Ok ($nm + " 运行中且心跳新鲜（pid=" + $spid + "，" + $age + " 秒前，阈值 " + $lim + "s）")
+        continue
+    }
+    $bits = @()
+    if (-not $alive) {
+        if ($spid -gt 0) { $bits += ("进程不在（pid=" + $spid + " 已死）") } else { $bits += '进程不在（没有 pid 记录）' }
+    }
+    if ($age -lt 0) { $bits += '心跳文件不存在' }
+    elseif ($age -gt $lim) { $bits += ("心跳 " + $age + "s 没更新（阈值 " + $lim + "s）") }
+    $why = ($bits -join '，')
+    if ($bootAge -ge 0 -and $bootAge -le 900) {
+        Info ($nm + " 不健康（" + $why + "），但机器开机才 " + $bootAge + " 秒 —— 唤醒 / 刚启动期间正常，等 ensure-all 拉")
+    } elseif ($age -ge 0 -and $age -le ($lim + 900)) {
+        Info ($nm + " 不健康（" + $why + "），仍在恢复宽限内（ensure-all 每 2 分钟补一次）")
+    } else {
+        Bad ($nm + " 不健康（" + $why + "）—— 自愈也没成功，面板会冻在最后一帧")
+    }
+}
+
 Write-Host "== 代理心跳与端口"
 $hb = Join-Path $InstallDir 'dsh-agent.hb'
 if (Test-Path $hb) {
