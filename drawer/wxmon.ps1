@@ -280,7 +280,26 @@ try {
     }
 } catch { }
 
+# 写盘失败计数器 + 壁纸目录复核间隔（2026-11-30）：wxmon 300s 一轮，失败时每轮记一行就够，
+# 不需要限流；目录复核是为了「Lively 换了一份副本」——旧目录还在、写还是成功的，只是没人读了。
+$writeFailN = 0
+$resolveEvery = 600
+$nextResolve = (Get-Date).AddSeconds($resolveEvery)
+# 启动即留痕（pid + 壁纸目录）：与 hwmon 同一套，「在往哪个目录写」不用猜
+Write-WxLog ('start pid=' + $PID + ' dir=' + $dir)
+
 while ($true) {
+    # 壁纸目录复核：新目录必须真有 dsh.js 才切（解析兜底的 dsqq0001.ab1 在别的机器上可能不存在）
+    if ((Get-Date) -ge $nextResolve) {
+        $nextResolve = (Get-Date).AddSeconds($resolveEvery)
+        $newDir = Resolve-WallpaperDir
+        if ($newDir -and ($newDir -ne $dir) -and (Test-Path -LiteralPath (Join-Path $newDir 'dsh.js'))) {
+            Write-WxLog ('dir: ' + $dir + ' -> ' + $newDir)
+            $dir = $newDir
+            $outFile = Join-Path $dir 'wx-data.js'
+            $tmpFile = Join-Path $dir 'wx-data.tmp'
+        }
+    }
     # 到点重解析位置：换城市 / 挂代理 之后不用重启进程也能跟上；失败保留上次结果
     if (([DateTime]::UtcNow - $locAt).TotalSeconds -gt $LOC_TTL) {
         $nl = Resolve-Loc
@@ -328,10 +347,24 @@ while ($true) {
     }
 
     if ($js) {
+        $wOk = $false
         try {
             [System.IO.File]::WriteAllText($tmpFile, $js, (New-Object System.Text.UTF8Encoding($false)))
-            Move-Item -LiteralPath $tmpFile -Destination $outFile -Force
-        } catch { }
+            # -ErrorAction Stop 不能省：本脚本 $ErrorActionPreference 是 SilentlyContinue，
+            # 不加它时 Move-Item 失败会被静默吞掉，看起来像「写成功了」（面板冻住却无一行日志）。
+            Move-Item -LiteralPath $tmpFile -Destination $outFile -Force -ErrorAction Stop
+            $wOk = $true
+        } catch {
+            Write-WxLog ('write failed: ' + $_.Exception.Message + ' file=' + $outFile)
+        }
+        if ($wOk) {
+            if ($writeFailN -gt 0) {
+                Write-WxLog ('write ok (recovered after ' + $writeFailN + ' failed round(s))')
+                $writeFailN = 0
+            }
+        } else {
+            $writeFailN++
+        }
     }
 
     # 每轮写一次心跳（2026-11-24 新增）：ensure-all.ps1 靠「pid 在 + 心跳新鲜」区分

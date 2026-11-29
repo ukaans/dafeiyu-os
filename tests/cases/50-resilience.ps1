@@ -96,6 +96,7 @@ Test-Case RES-002 '健壮' '有上限的日志未超限' medium {
             @{ File = 'agent-watch.log'; Limit = 262144 }
             @{ File = 'ensure-all.log'; Limit = 262144 }
             @{ File = 'dock-add-host.log'; Limit = 262144 }
+            @{ File = 'hwmon.log'; Limit = 262144 }
             @{ File = 'audit.log'; Limit = 2097152 }
         )) {
         $sz = Res-Size (Join-Path $inst $c.File)
@@ -913,8 +914,8 @@ Test-Case RES-020 '健壮' '采样进程看护：缺失才补、心跳老了才�
     # 同一常量写两处是本仓库的老病（端口写过九处、summon 命令表写过四处）：改了一处忘了另一处，
     # 自检要么按旧阈值放过真卡死，要么按新阈值把正常的一轮当成卡死。
     $vrf = Read-Raw (Join-Path $root 'verify.ps1')
-    if ($vrf -notmatch '@\{ Name = ''hwmon''; Limit = 180 \}') { throw 'verify.ps1 的采样自检里 hwmon 阈值不是 180s（与 ensure-all 的 180s 必须一致）' }
-    if ($vrf -notmatch '@\{ Name = ''wxmon''; Limit = 900 \}') { throw 'verify.ps1 的采样自检里 wxmon 阈值不是 900s（与 ensure-all 的 900s 必须一致）' }
+    if ($vrf -notmatch '@\{ Name = ''hwmon''; Limit = 180;') { throw 'verify.ps1 的采样自检里 hwmon 阈值不是 180s（与 ensure-all 的 180s 必须一致）' }
+    if ($vrf -notmatch '@\{ Name = ''wxmon''; Limit = 900;') { throw 'verify.ps1 的采样自检里 wxmon 阈值不是 900s（与 ensure-all 的 900s 必须一致）' }
     if ($vrf -notmatch [regex]::Escape('$nm + ''.hb''')) { throw 'verify.ps1 的采样自检没看心跳文件（只判 pid 会放过「进程在但不动」）' }
 
     # 心跳必须是 tmp + 原子覆盖：直接 WriteAllText 会让读到空文件的 ensure-all 判错
@@ -1168,3 +1169,121 @@ function StartHidden([string]$exe, [string[]]$argv) { [IO.File]::AppendAllText('
 
     ('宿主互斥体 ' + $mtxHost + ' 三处（宿主 / ensure-all / verify.ps1）逐字一致；互斥体在零动作、不在恰好拉起一次（静态 + 沙箱活体）')
 } -Hint '症状：抽屉里点「＋」没反应，而 /adddock.gif 明明回了 GIF。查 ensure-all.log 有没有 dock-add-host missing；改互斥体名要两边一起改'
+
+
+Test-Case RES-024 '健壮' '采样写盘失败要留痕（心跳新鲜 ≠ 数据写进去了）' medium {
+    # 2026-11-30：两个采样脚本的写盘分支原来都是 try { … } catch { }。壁纸目录被换掉 / 权限变了 /
+    # 文件被占住时异常被吞掉，而心跳（hwmon.hb / wxmon.hb）照旧每轮刷新 —— 于是 ensure-all 判
+    # 「它在转」、verify 判「心跳新鲜」、RUN-014/15 也全绿，面板却冻在最后一帧；只有 RES-009 会报，
+    # 而它还会被「机器刚睡醒」的宽限解释成 warn。这条把「失败要说出来」钉住：
+    #   ①静态：两个脚本必须把写盘失败记进自己的日志；Move-Item 必须带 -ErrorAction Stop
+    #     （本仓库常驻脚本的 $ErrorActionPreference 都是 SilentlyContinue，不加它函数会把失败
+    #     当成成功，正是这次要修的病）；
+    #   ②静态：verify.ps1 在心跳之外必须再看一眼壁纸目录里那份数据文件的 mtime；
+    #   ③活体：把 hwmon.ps1 拷进沙箱（互斥体改名 + LOCALAPPDATA 改指沙箱 + 目录复核间隔 1 秒），
+    #     先用一个同名目录挡住 hw-data.tmp → 必须写失败、留痕、心跳照旧；再把障碍移开 →
+    #     必须自己恢复；最后把沙箱壁纸目录「搬走」→ 必须自己跟到新目录（dir: 行）。
+    #     全程不碰真实采样进程（真 hwmon 持有的是另一个互斥体）。
+    $root = Get-DshRoot
+    $hw = Read-Raw (Join-Path $root 'drawer\hwmon.ps1')
+    $wx = Read-Raw (Join-Path $root 'drawer\wxmon.ps1')
+    $vfy = Read-Raw (Join-Path $root 'verify.ps1')
+
+    if ($hw -notmatch "'DesktopPage\\hwmon\.log'") { throw 'hwmon.ps1 没把日志落到 hwmon.log（写盘失败仍然零痕迹）' }
+    if ($hw -notmatch 'write failed') { throw 'hwmon.ps1 写盘失败时没留痕（面板冻住时看不出是「没写进去」）' }
+    if ($hw -notmatch '\$lastFailLog') { throw 'hwmon.ps1 写盘失败的日志没有限流（2 秒一轮会把日志刷爆）' }
+    if ($hw -notmatch 'write ok \(recovered') { throw 'hwmon.ps1 写盘恢复后没有留痕（看不出它是从什么时候好起来的）' }
+    if ($hw -notmatch 'Move-Item[^\r\n]*\$outFile[^\r\n]*-Force[^\r\n]*-ErrorAction Stop') {
+        throw 'hwmon.ps1 的 Move-Item 没有 -ErrorAction Stop（$ErrorActionPreference=SilentlyContinue 下失败会被当成成功）'
+    }
+    if ($hw -notmatch "\$resolveEvery = 600") { throw 'hwmon.ps1 没有壁纸目录复核间隔（Lively 换了一份副本后它永远不知道）' }
+    if ($hw -notmatch "Write-HwLog \('dir: '") { throw 'hwmon.ps1 换壁纸目录时没留痕（静默搬走没人看得出来）' }
+    if ($hw -notmatch "'start pid='") { throw 'hwmon.ps1 启动时没留痕（「它到底在往哪个壁纸目录写」只能靠猜）' }
+
+    if ($wx -notmatch 'write failed') { throw 'wxmon.ps1 写盘失败时没留痕（wx-data.js 冻住而日志干净）' }
+    if ($wx -notmatch 'write ok \(recovered') { throw 'wxmon.ps1 写盘恢复后没有留痕' }
+    if ($wx -notmatch 'Move-Item[^\r\n]*\$outFile[^\r\n]*-Force[^\r\n]*-ErrorAction Stop') {
+        throw 'wxmon.ps1 的 Move-Item 没有 -ErrorAction Stop（失败会被静默吞掉）'
+    }
+    if ($wx -notmatch "Write-WxLog \('dir: '") { throw 'wxmon.ps1 换壁纸目录时没留痕' }
+    if ($wx -notmatch "'start pid='") { throw 'wxmon.ps1 启动时没留痕（看不出它在写哪个壁纸目录）' }
+
+    if ($vfy -notmatch 'hw-data\.js') { throw 'verify.ps1 的采样段没看 hw-data.js（心跳新鲜但数据没落盘就报不出来）' }
+    if ($vfy -notmatch 'wx-data\.js') { throw 'verify.ps1 的采样段没看 wx-data.js' }
+    if ($vfy -notmatch '心跳却还在刷') { throw 'verify.ps1 没把「心跳在刷但数据没更新」说成写盘失败（人看了不知道往哪查）' }
+
+    # ---- 活体：沙箱里跑一遍「失败 → 留痕 → 恢复 → 跟随新目录」
+    $tmp = Join-Path $env:TEMP ('dsh_hwwrite_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    $wallA = Join-Path $tmp 'wallA'
+    $appDir = Join-Path $tmp 'DesktopPage'
+    [void](New-Item -ItemType Directory -Path $wallA -Force)
+    [void](New-Item -ItemType Directory -Path $appDir -Force)
+    $oldWall = $env:DSH_WALLPAPER
+    $p = $null
+    try {
+        # 沙箱壁纸目录只需要 index.html（Resolve-WallpaperDir 的第一档判据）
+        [IO.File]::WriteAllText((Join-Path $wallA 'index.html'), '<html></html>')
+        # 障碍：hw-data.tmp 做成目录 → WriteAllText 必抛。不依赖 ACL，也不用改权限。
+        [void](New-Item -ItemType Directory -Path (Join-Path $wallA 'hw-data.tmp') -Force)
+
+        # 沙箱副本：互斥体改名（真 hwmon 在跑时它才拿得到）、LOCALAPPDATA 指向沙箱（pid/hb/log
+        # 全落沙箱）、目录复核间隔 1 秒（否则要等 10 分钟才看得到跟随行为）
+        $sand = $hw.Replace('Global\DesktopPage_hwmon', 'Global\DesktopPage_hwmon_SANDBOX')
+        $sand = $sand.Replace('$env:LOCALAPPDATA', ("'" + $tmp + "'"))
+        $sand = $sand.Replace('$resolveEvery = 600', '$resolveEvery = 1')
+        $sandFile = Join-Path $tmp 'hwmon_sandbox.ps1'
+        [IO.File]::WriteAllText($sandFile, $sand, (New-Object System.Text.UTF8Encoding($true)))
+
+        $logF = Join-Path $appDir 'hwmon.log'
+        $hbF = Join-Path $appDir 'hwmon.hb'
+        $env:DSH_WALLPAPER = $wallA
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = 'powershell.exe'
+        $psi.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + $sandFile + '"'
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $p = [System.Diagnostics.Process]::Start($psi)
+
+        # 形态一：写不进去 → 必须留痕，而且心跳还在刷（这正是「看不见」的那种组合）
+        $deadline = (Get-Date).AddSeconds(30)
+        $seen = $false
+        while ((Get-Date) -lt $deadline) {
+            if ((Test-Path -LiteralPath $logF) -and ([IO.File]::ReadAllText($logF) -match 'write failed')) { $seen = $true; break }
+            Start-Sleep -Milliseconds 300
+        }
+        if (-not $seen) { throw '沙箱里写盘失败后 hwmon.log 没有任何记录（真机上就是「面板冻住、日志干净」）' }
+        if (-not (Test-Path -LiteralPath $hbF)) { throw '写盘失败时心跳也没写 —— 那就分不清「没写进去」与「进程不动」了' }
+        $dataA = Join-Path $wallA 'hw-data.js'
+        if (Test-Path -LiteralPath $dataA) { throw '障碍还在却写成功了（沙箱不成立，判据会变成假绿）' }
+
+        # 形态二：障碍移开 → 自己恢复并落盘，日志要有 recovered 行
+        [System.IO.Directory]::Delete((Join-Path $wallA 'hw-data.tmp'))
+        $deadline = (Get-Date).AddSeconds(25)
+        $rec = $false
+        while ((Get-Date) -lt $deadline) {
+            if (([IO.File]::ReadAllText($logF) -match 'write ok \(recovered') -and (Test-Path -LiteralPath $dataA)) { $rec = $true; break }
+            Start-Sleep -Milliseconds 300
+        }
+        if (-not $rec) { throw '障碍移开后没有恢复（既不落盘也没有 write ok (recovered) 行）' }
+
+        # 形态三：沙箱壁纸目录「搬走」→ 必须自己跟到含 dsh.js 的新目录并留 dir: 行
+        $lib = Join-Path $tmp 'Lively Wallpaper\Library\wallpapers\wallB'
+        [void](New-Item -ItemType Directory -Path $lib -Force)
+        [IO.File]::WriteAllText((Join-Path $lib 'dsh.js'), '// sandbox')
+        [System.IO.File]::Delete((Join-Path $wallA 'index.html'))
+        $deadline = (Get-Date).AddSeconds(25)
+        $moved = $false
+        while ((Get-Date) -lt $deadline) {
+            if (([IO.File]::ReadAllText($logF) -match 'dir: ') -and (Test-Path -LiteralPath (Join-Path $lib 'hw-data.js'))) { $moved = $true; break }
+            Start-Sleep -Milliseconds 300
+        }
+        if (-not $moved) { throw '壁纸目录换了之后没有跟过去（会一直往没人读的旧目录写，面板永久冻住）' }
+    } finally {
+        if ($oldWall) { $env:DSH_WALLPAPER = $oldWall } else { [System.Environment]::SetEnvironmentVariable('DSH_WALLPAPER', $null, 'Process') }
+        if ($p -and -not $p.HasExited) { try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch { } }
+        try { [System.IO.Directory]::Delete($tmp, $true) } catch { }
+    }
+
+    '两个采样都留痕（write failed / recovered / dir:），Move-Item 带 -ErrorAction Stop；verify 看数据文件 mtime；沙箱活体三形态（失败留痕 / 恢复 / 跟随新目录）'
+} -Hint '症状：硬件或天气面板冻在最后一帧，而 hwmon.hb / wxmon.hb 是新鲜的（ensure-all 与 verify 都说它在转）。先看 hwmon.log / wxmon.log 的 write failed 与 dir: 行'
+

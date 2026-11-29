@@ -159,7 +159,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1 -Intrusive
 | RUN-014 | **`wxmon.hb` 心跳新鲜**：pid 只能证明进程还在，「进程在、循环不动」这台机器上真发生过两次（2026-11-24 冻 12 小时、11-25 睡眠后延迟两分半）。判据 = 心跳文件存在、内容是 `ts=<epoch毫秒>`、不晚于当前时间 120s 以上、mtime 距今 ≤900s（3 个周期）；机器恢复通电不足 900s 时只报数值不判红 |
 | RUN-015 | **`hwmon.hb` 心跳新鲜**：与 `RUN-014` 同构（2026-11-26 加）。`hwmon` 每 2 秒写一次 `hw-data.js`，卡住时硬件面板只是冻在最后一帧、pid 判活看不出来；判据 = 心跳文件存在、内容 `ts=<epoch毫秒>`、mtime 距今 ≤180s（2s × 90 轮，与 `ensure-all` 采样段的阈值一致），机器恢复通电不足 180s 时只报数不判红 |
 
-### 50-resilience · 健壮性与容量（23 条）
+### 50-resilience · 健壮性与容量（24 条）
 | 编号 | 查什么 |
 |---|---|
 | RES-001 | `wheel.log` / `dsh-run.log` **有 256KB 轮转**（查写入方代码里的阈值 + `FileMove`/`Move-Item` 改名，不只看尺寸）+ 未超 1MB |
@@ -185,6 +185,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1 -Intrusive
 | RES-021 | **睡眠恢复后采样不拖延**：`wxmon` 主循环不许再 `Start-Sleep -Seconds $Interval`（系统睡眠会冻结它，醒来后仍要睡完剩余时间），必须按墙钟算 `$deadline = (Get-Date).AddSeconds($Interval)` 并 5 秒粒度轮询、睡过头记 `wake gap`；`hwmon`（2s 一轮）不许跟着改 |
 | RES-022 | **代理看护的行为级护栏（`ensure-all` 代理段）**：`RES-019` 只做静态文本断言，能在 `elseif (-not (AgentHealthy))` 分支里塞一句 `StartHidden` 而不被它发现（文本上仍然没有 `taskkill`、`left to watch` 也还在），行为却变回「每 2 分钟拉起一个新代理」。这条把代理段取到沙箱、用桩函数跑三形态：pid 不在 → 恰好补起一次；pid 在但不健康 → 只记 `left to watch`、**不许拉也不许杀**；pid 在且健康 → 一个动作一行日志都不许有 |
 | RES-023 | **快捷启动栏宿主有看护（`ensure-all` 4b 段）**：`dock-add-host.ps1` 原来只在登录时被拉起一次、之后没人管，挂了的表现是「点＋没反应」（代理只写 `dock-add.trigger`），而那条 trigger 会一直留着、下次登录自己弹框。要求和 `dock-add-host.ps1` 里新建互斥体时用的名字**逐字一致**（错一个字符就变成每 2 分钟拉一个立刻退出的进程，而日志看起来很像是它在自愈），只按互斥体判活（扫命令行会被探针命令误匹配）；**三处**（宿主 / `ensure-all` / `verify.ps1`）的互斥体名必须逐字一致 —— 只改前两处、漏了自检，自检就永远报「宿主没在跑」（那是 info，不挡退出码，慢慢就没人信了）；沙箱两形态：互斥体在 → 零动作、不在 → 恰好拉起一次。**2026-11-29 补 6 条**（宿主自己写日志）：日志必须落在安装目录的 `dock-add-host.log`、必须有 `Log()` 函数、`Add-Type` 失败与启动成功都要留痕（前者是「起来就退」最常见的一种，缺它就只看到 `ensure-all` 每 2 分钟拉一次）、超 256KB 必须**改名成 `.1`** 而不是截空（截空会把唯一的历史抹掉） |
+| RES-024 | **采样写盘失败要留痕（心跳新鲜 ≠ 数据写进去了）**：两个采样脚本的写盘分支原来都是 `try { … } catch { }` —— 壁纸目录被换掉 / 权限变了 / 文件被占住时异常被吞掉，而心跳照旧每轮刷新，于是 `ensure-all` 判「它在转」、`verify.ps1` 判「心跳新鲜」、`RUN-014/15` 全绿，面板却冻在最后一帧（只有 `RES-009` 会报，而它还可能被「机器刚睡醒」的宽限解释成 warn）。三段判据：①静态 —— 两个脚本必须把写盘失败写进自己的日志（`hwmon.log` / `wxmon.log`，含 `write failed` 与 `write ok (recovered`）、`Move-Item` 必须带 `-ErrorAction Stop`（本仓库常驻脚本的 `$ErrorActionPreference` 都是 `SilentlyContinue`，不加它函数会把失败当成成功）、换壁纸目录要留 `dir:`、启动要留 `start pid=… dir=…`；②静态 —— `verify.ps1` 在心跳之外必须再看壁纸目录里那份数据文件的 mtime（心跳只说循环在转，不说数据写进去了）；③活体 —— 把 `hwmon.ps1` 拷进沙箱（互斥体加 `_SANDBOX`、`LOCALAPPDATA` 指沙箱、目录复核间隔 1 秒），先用同名目录挡住 `hw-data.tmp` → 必须写失败 + 留痕 + 心跳照旧；移开障碍 → 必须自己恢复；把沙箱壁纸目录搬走 → 必须自己跟到含 `dsh.js` 的新目录（2026-11-30） |
 
 ### 60-data · 数据完整性（9 条）
 | 编号 | 查什么 |
@@ -199,7 +200,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1 -Intrusive
 | DAT-008 | **待办生成物整份替换**：`SyncTodoFile` 不许「先 `FileDelete(TODO_JS)` 再 `FileAppend`」（删成功后有「文件不存在」空窗，壁纸 10 秒热加载会读到空面板；删失败则追加在旧内容后面，每次同步再叠一份 `__TODO_TS`，只增不减且 `node --check` 照样过）；必须走 `WriteFileAtomic`（tmp + `FileMove`，`UTF-8-RAW` 与代理侧一致）。活体看真实 `todo-data.js` 是否只有 1 份定义（2026-11-10 修） |
 | DAT-009 | **图标重建失败时不毁旧图标**：在临时副本上把 `Add-Type` 换成必抛异常，验证「非 0 退出 + 旧图标原样保留 + `icons.new-*` 暂存目录清理干净 + stderr 有 `add-type` 提示」。判据用 `ProcessStartInfo` 起子进程（本机 PS 5.1 的 `Start-Process -RedirectStandard*` 有 bug，会以「测试手法坏了」的形状假红，2026-11-15 修） |
 
-合计 101 条。
+合计 102 条。
 
 ---
 
@@ -246,6 +247,7 @@ Test-Case XXX-002 '分类' '需要人工判断的' low {
 - **RES-014 会往 `wheel.log` 追加一行 `diag:`**（与 RUN-011 同类，走文件通道写 `summon.cmd=diag`）。
 - **临时探针绝不放 `tests\out`**：`STA-002`（BOM）与 `STA-004`（Parser 全量 `.ps1`）会扫到，放进去就是假红；一律放 `%TEMP%`，跑完删。
 - **RES-015 / DAT-008 / RES-016 各会写一份临时目录**（`%TEMP%\dsh_audit_*` / `dsh_todo_*` / `dsh_rot_*`）：`RES-015` 把 `Write-Audit` 取出来跑一次轮转，`DAT-008` 只读真实 `todo-data.js`，`RES-016` 先把 `.1` 用只读句柄占住再造一次「改名失败」；跑完自己删目录，**不碰真实 `audit.log`**。
+- **RES-024 会起一个沙箱 `powershell` 子进程**（`%TEMP%\dsh_hwwrite_*`：`hwmon.ps1` 副本 + 假壁纸目录 + 假 `LOCALAPPDATA`），跑 3~20 秒后自己杀掉并删目录；互斥体带 `_SANDBOX` 后缀，**不会碰真实采样进程**，也不会写真实 `hw-data.js`。它只在沙箱目录里读写。
 - **用例里绝对不要用 `/summon.gif` 造测试数据**：那条路由只认 `d=1|hide`，其余一切（包括 `d=diag`）都会写成 `show` —— 深夜跑测试会把抽屉弹到用户脸上（2026-11-09 踩过，改成直接写 `summon.cmd` 文件）。
 - **`STA-022` 只校验仓库里的 `drawer\ensure-all.ps1`**：游戏守卫本体（`SessionGuard.exe` / `.ini`）装在 `%LOCALAPPDATA%\SessionGuard\`、**不在本仓库**，所以这条只咬「守卫联动代码还在不在、判据对不对」，不检查守卫本身是否在跑 —— 换了台没装守卫的机器它照样绿（那是对的：没守卫就该正常补抽屉）。守卫**运行时**状态看 `verify.ps1` 的「游戏守卫（库外进程）」段：进程 + 心跳两项，给了 10 分钟宽限（`ensure-all` 每 2 分钟自愈，按秒判会假红）。
 - **AHK 不能靠 `/validate` 证明没问题**：本机 `AutoHotkey64.exe /validate <script>` 返回 exit=0 且无任何输出（既不是 Syntax OK，也不是失败），所以别把它当验收。 `DesktopPage.ahk` 只查编码、函数定义位置、原子写模式这些静态特征；**改完仍要重启抽屉看 `wheel.log` / `audit.log` 里动作对不对**。`RUN-011` 只能证明"主循环还在转"。滚轮判定层可脚本化验证：`summon.cmd` 写 `classify=<hwnd>`，壁纸页 WebView2 的 RenderWidgetHost 应回 `desk=1`（root=Progman），Chrome 的应回 `desk=0`。

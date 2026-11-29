@@ -122,6 +122,10 @@ Write-Host "== 采样进程（hwmon / wxmon）"
 # 这两个进程各自每轮写一份数据（hwmon 2 秒、wxmon 300 秒），并刷自己的 *.hb 心跳。
 # 判活必须看心跳、不能只看 pid：2026-11-24 wxmon 卡在 DNS 解析上 12 小时 —— 进程一直在、
 # wxmon.log 停在原地、wx-data.js 冻在最后一帧，pid 判活完全看不出来（那次只有 RES-009 报了）。
+# 2026-11-30 起再加一档：心跳只证明「循环在转」，不证明「数据写进了壁纸目录」。两个采样脚本的
+# 写盘失败分支原来都是 catch { }（目录被换掉 / 权限变了 / 文件被占住），那种时候心跳照旧新鲜、
+# 面板却冻住 —— 所以单独看一眼壁纸目录里那份数据文件的 mtime。两个脚本现在也会把写盘失败记进
+# 自己的日志（hwmon.log / wxmon.log），红了先看那里的 write failed 行。
 # 宽限两档：
 #   ① 机器开机不足 900 秒 → 只记 info。睡眠会冻结 Start-Sleep 的计时（2026-11-25 实测：
 #      醒来后还要把剩余 300 秒睡完），刚唤醒时心跳必然很老，按秒判是假红制造机。
@@ -130,9 +134,38 @@ Write-Host "== 采样进程（hwmon / wxmon）"
 # 超过两档才 FAIL：那时自愈也已经失败了（与游戏守卫那段同一个理由）。
 $bootAge = -1
 try { $bootAge = [int]((Get-Date) - (Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime).TotalSeconds } catch { $bootAge = -1 }
+
+# 壁纸目录：与 hwmon.ps1 / wxmon.ps1 的 Resolve-WallpaperDir 同一套优先级
+# （DSH_WALLPAPER → Lively 的 WallpaperLayout.json → 含 dsh.js 的最新副本）。
+# 解析不到就只跳过「数据新鲜度」这一档，别的判据照旧 —— 自检不该因为没装 Lively 整段哑掉。
+$wallDir = ''
+try {
+    if ($env:DSH_WALLPAPER -and (Test-Path -LiteralPath (Join-Path $env:DSH_WALLPAPER 'index.html'))) {
+        $wallDir = $env:DSH_WALLPAPER
+    }
+    if (-not $wallDir) {
+        $lay = Join-Path $env:LOCALAPPDATA 'Lively Wallpaper\WallpaperLayout.json'
+        if (Test-Path -LiteralPath $lay) {
+            $j = [System.IO.File]::ReadAllText($lay, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+            foreach ($it in @($j)) {
+                $wp = [string]$it.LivelyInfoPath
+                if ($wp -and (Test-Path -LiteralPath (Join-Path $wp 'dsh.js'))) { $wallDir = $wp; break }
+            }
+        }
+    }
+    if (-not $wallDir) {
+        $best = ''; $bestTs = [datetime]::MinValue
+        foreach ($d in @(Get-ChildItem (Join-Path $env:LOCALAPPDATA 'Lively Wallpaper\Library\wallpapers') -Directory -ErrorAction SilentlyContinue)) {
+            if (-not (Test-Path -LiteralPath (Join-Path $d.FullName 'dsh.js'))) { continue }
+            if ($d.LastWriteTime -gt $bestTs) { $best = $d.FullName; $bestTs = $d.LastWriteTime }
+        }
+        $wallDir = $best
+    }
+} catch { $wallDir = '' }
+
 foreach ($smp in @(
-        @{ Name = 'hwmon'; Limit = 180 }
-        @{ Name = 'wxmon'; Limit = 900 }
+        @{ Name = 'hwmon'; Limit = 180; Data = 'hw-data.js' }
+        @{ Name = 'wxmon'; Limit = 900; Data = 'wx-data.js' }
     )) {
     $nm = $smp.Name
     $lim = [int]$smp.Limit
@@ -141,8 +174,20 @@ foreach ($smp in @(
     $beatF = Join-Path $InstallDir ($nm + '.hb')
     $age = -1
     if (Test-Path $beatF) { try { $age = [int]((Get-Date) - (Get-Item $beatF).LastWriteTime).TotalSeconds } catch { $age = -1 } }
-    if ($alive -and $age -ge 0 -and $age -le $lim) {
-        Ok ($nm + " 运行中且心跳新鲜（pid=" + $spid + "，" + $age + " 秒前，阈值 " + $lim + "s）")
+    # 数据文件在壁纸目录（不在 DesktopPage）：心跳新鲜而这份不更新 = 写盘失败 / 换了目录
+    $dAge = -1
+    if ($wallDir) {
+        $dF = Join-Path $wallDir $smp.Data
+        if (Test-Path -LiteralPath $dF) { try { $dAge = [int]((Get-Date) - (Get-Item -LiteralPath $dF).LastWriteTime).TotalSeconds } catch { $dAge = -1 } }
+    }
+    $hbOk = ($alive -and $age -ge 0 -and $age -le $lim)
+    $dataOk = ((-not $wallDir) -or ($dAge -ge 0 -and $dAge -le $lim))
+    if ($hbOk -and $dataOk) {
+        if ($wallDir) {
+            Ok ($nm + " 运行中且心跳新鲜（pid=" + $spid + "，" + $age + " 秒前，阈值 " + $lim + "s；" + $smp.Data + " " + $dAge + " 秒前）")
+        } else {
+            Ok ($nm + " 运行中且心跳新鲜（pid=" + $spid + "，" + $age + " 秒前，阈值 " + $lim + "s；没解析到壁纸目录，数据新鲜度未判）")
+        }
         continue
     }
     $bits = @()
@@ -151,13 +196,20 @@ foreach ($smp in @(
     }
     if ($age -lt 0) { $bits += '心跳文件不存在' }
     elseif ($age -gt $lim) { $bits += ("心跳 " + $age + "s 没更新（阈值 " + $lim + "s）") }
+    if (-not $dataOk) {
+        if ($dAge -lt 0) { $bits += ($smp.Data + " 不在壁纸目录（" + $wallDir + "）") }
+        else { $bits += ($smp.Data + " 已 " + $dAge + "s 没更新（阈值 " + $lim + "s，心跳却还在刷 —— 写盘失败）") }
+    }
     $why = ($bits -join '，')
+    $hintTail = ''
+    if (-not $dataOk) { $hintTail = '；看 ' + $nm + '.log 的 write failed 行' }
+    $staleAge = if ($dataOk) { $age } else { $dAge }
     if ($bootAge -ge 0 -and $bootAge -le 900) {
-        Info ($nm + " 不健康（" + $why + "），但机器开机才 " + $bootAge + " 秒 —— 唤醒 / 刚启动期间正常，等 ensure-all 拉")
-    } elseif ($age -ge 0 -and $age -le ($lim + 900)) {
-        Info ($nm + " 不健康（" + $why + "），仍在恢复宽限内（ensure-all 每 2 分钟补一次）")
+        Info ($nm + " 不健康（" + $why + "），但机器开机才 " + $bootAge + " 秒 —— 唤醒 / 刚启动期间正常，等 ensure-all 拉" + $hintTail)
+    } elseif ($staleAge -ge 0 -and $staleAge -le ($lim + 900)) {
+        Info ($nm + " 不健康（" + $why + "），仍在恢复宽限内（ensure-all 每 2 分钟补一次）" + $hintTail)
     } else {
-        Bad ($nm + " 不健康（" + $why + "）—— 自愈也没成功，面板会冻在最后一帧")
+        Bad ($nm + " 不健康（" + $why + "）—— 自愈也没成功，面板会冻在最后一帧" + $hintTail)
     }
 }
 
