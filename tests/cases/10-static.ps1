@@ -602,3 +602,102 @@ $ahkScript = Join-Path $appDir 'stub.ahk'
 
     '守卫新鲜时 0 次启动、只记 skipped；守卫不在时恰好补起 1 次；自愈按 60s 心跳判假死且在 Test-Path 闸内（静态 + 沙箱活体）'
 } -Hint '2026-11-15 13:32 写进运行目录的热补丁没进仓库；这段一旦丢了，玩游戏时 AutoHotkey 会被反作弊连坐（2026-11-17 入库并加锁）'
+
+Test-Case STA-023 '静态' '反查城市有第二家兜底（Nominatim 常年超时不再一票否决）' medium {
+    # 2026-12-01 实测：Nominatim 在本机连续 20+ 轮全是「操作超时」（12 秒打满、一次没成），
+    # 而 Get-CityFromLatLon 只有这一家 —— 「Windows 定位拿到坐标」这条最准的路**永久**换不出城市名，
+    # 每一轮都退回 IP 定位（11-14 实测 IP=香港 / 系统定位=广州，差一千多公里）；
+    # 日志还照样写 `via windows+nominatim`，看日志的人会以为系统定位生效了。
+    # 判据：两家按顺序兜底 + Nominatim 超时收敛 + src 诚实 + 函数级活体三形态。
+    $t = Read-Raw (Join-Path (Get-DshRoot) 'drawer\wxmon.ps1')
+    $grab = {
+        param($code, $fn)
+        $i = $code.IndexOf('function ' + $fn)
+        if ($i -lt 0) { return '' }
+        $j = $code.IndexOf("`nfunction ", $i + 1)
+        if ($j -lt 0) { $j = $code.Length }
+        return $code.Substring($i, $j - $i)
+    }
+    $nom = & $grab $t 'Get-CityFromNominatim'
+    $bdc = & $grab $t 'Get-CityFromBdc'
+    $both = & $grab $t 'Get-CityFromLatLon'
+    $rl = & $grab $t 'Resolve-Loc'
+    if (-not $nom) { throw '找不到 Get-CityFromNominatim' }
+    if (-not $bdc) { throw '找不到 Get-CityFromBdc（Nominatim 不通时就没有第二家，城市永远只能来自 IP）' }
+    if (-not $both) { throw '找不到 Get-CityFromLatLon' }
+    if (-not $rl) { throw '找不到 Resolve-Loc' }
+
+    # 1) 顺序：先 Nominatim 再 BigDataCloud（反了会退化成只到区/省）
+    $i1 = $both.IndexOf('Get-CityFromNominatim')
+    $i2 = $both.IndexOf('Get-CityFromBdc')
+    if ($i1 -lt 0 -or $i2 -lt 0 -or $i1 -gt $i2) { throw 'Get-CityFromLatLon 不是「Nominatim → BigDataCloud」的顺序' }
+
+    # 2) 两家都必须带超时；Nominatim 常年不通，超时得收敛（原来 12s 每轮白等）
+    if ($nom -notmatch 'TimeoutSec\s+(\d+)') { throw 'Nominatim 没带 -TimeoutSec' }
+    if ([int]$Matches[1] -gt 8) { throw ('Nominatim 超时 ' + $Matches[1] + 's 太长：它本机常年不通，每一轮都要白等这么久') }
+    if ($bdc -notmatch 'TimeoutSec\s+(\d+)') { throw 'BigDataCloud 没带 -TimeoutSec' }
+    if ($bdc -notmatch 'reverse-geocode-client') { throw '第二家不是 BigDataCloud 的反查接口' }
+    if ($bdc -notmatch 'localityLanguage') { throw '第二家没要求中文（面板会显示英文城市名）' }
+
+    # 3) src 必须诚实：不许再写死 'windows+nominatim'
+    if ($both -notmatch "src\s*=\s*'nominatim'") { throw 'Get-CityFromLatLon 没告诉调用方走的是哪一家' }
+    if ($both -notmatch "src\s*=\s*'bigdatacloud'") { throw 'Get-CityFromLatLon 没给 BigDataCloud 打 src' }
+    # 注释里提到旧写法是正常的（本轮就写在了注释里）—— 判据只看剥掉整行注释后的代码
+    $codeOnly = (($t -split '?
+') | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
+    if ($codeOnly -match "'windows\+nominatim'") { throw "src 又写死成 'windows+nominatim' 了（走 BigDataCloud 时日志会撒谎）" }
+    if ($rl -notmatch [regex]::Escape("'windows+' +")) { throw 'Resolve-Loc 没把 provider 拼进 src' }
+    if ($rl -notmatch [regex]::Escape('$r.src')) { throw 'Resolve-Loc 没引用 provider 字段' }
+
+    # 活体（函数级）：桩掉 Invoke-RestMethod，看它到底会不会换到第二家 ——
+    # 三个形态都是「文本全对、行为错」能躲过静态判据的地方。
+    $probe = {
+        param($fNom, $fBdc, $fBoth)
+        $calls = New-Object System.Collections.ArrayList
+        function Write-WxLog([string]$m) { }
+        function Invoke-RestMethod {
+            param($Uri, $TimeoutSec, $Headers)
+            [void]$calls.Add([string]$Uri)
+            if ([string]$Uri -match 'nominatim') { throw '操作超时。' }
+            if ([string]$Uri -match 'bigdatacloud') {
+                return [pscustomobject]@{ city = '广州市'; locality = '天河區'; principalSubdivision = '广东省' }
+            }
+            throw 'unexpected url'
+        }
+        . ([scriptblock]::Create($fNom))
+        . ([scriptblock]::Create($fBdc))
+        . ([scriptblock]::Create($fBoth))
+        # ① Nominatim 超时 → 必须换到第二家，且城市要剥掉「市」
+        $a = Get-CityFromLatLon 23.1994 113.3529
+        $callsA = @($calls)
+        # ② 两家都不通 → 必须是 $null（调用方靠它退回 IP），不许拿空串冒充成功
+        $calls.Clear()
+        function Invoke-RestMethod { param($Uri, $TimeoutSec, $Headers) [void]$calls.Add([string]$Uri); throw 'no route to host' }
+        $b = Get-CityFromLatLon 23.1994 113.3529
+        # ③ Nominatim 恢复 → 只许打第一家（第二家不许被顺带调用）
+        $calls.Clear()
+        function Invoke-RestMethod {
+            param($Uri, $TimeoutSec, $Headers)
+            [void]$calls.Add([string]$Uri)
+            if ([string]$Uri -match 'nominatim') {
+                return [pscustomobject]@{ display_name = '天河区, 广州市, 广东省, 中国'; address = [pscustomobject]@{ city = '广州市' } }
+            }
+            throw 'should not reach second provider'
+        }
+        $c = Get-CityFromLatLon 23.1994 113.3529
+        $callsC = @($calls)
+        [pscustomobject]@{ A = $a; CallsA = $callsA; B = $b; C = $c; CallsC = $callsC }
+    }
+    $r = & $probe $nom $bdc $both
+
+    if (-not $r.A) { throw 'Nominatim 超时时没有换到第二家（城市还是拿不到）' }
+    if ($r.A.city -ne '广州') { throw ('第二家没剥掉「市」字：' + $r.A.city) }
+    if ($r.A.src -ne 'bigdatacloud') { throw ('src 没指向第二家：' + $r.A.src) }
+    if (@($r.CallsA).Count -ne 2) { throw ('Nominatim 失败时应当恰好试两家（实际 ' + @($r.CallsA).Count + ' 次）') }
+    if ($r.C -and $r.C.city -ne '广州') { throw ('Nominatim 可用时没取到市名：' + $r.C.city) }
+    if ($r.C -and $r.C.src -ne 'nominatim') { throw ('第一家有结果时 src 应当是 nominatim：' + $r.C.src) }
+    if (@($r.CallsC).Count -ne 1) { throw ('第一家有结果时不该再打第二家（实际 ' + @($r.CallsC).Count + ' 次）') }
+    if ($null -ne $r.B) { throw '两家都不通时应当返回 $null（否则 Resolve-Loc 会把「空城市」当成功）' }
+
+    '两家按顺序兜底（Nominatim → BigDataCloud），超时收敛到 8s 内，src 诚实；三形态活体验过'
+} -Hint '症状：天气面板城市常年停在 IP 解析出来的那个，wxmon.log 每 15 分钟一行 reverse-geo(nominatim) failed。Nominatim 不通时它是唯一来源'
