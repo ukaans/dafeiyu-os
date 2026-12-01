@@ -701,3 +701,86 @@ Test-Case STA-023 '静态' '反查城市有第二家兜底（Nominatim 常年超
 
     '两家按顺序兜底（Nominatim → BigDataCloud），超时收敛到 8s 内，src 诚实；三形态活体验过'
 } -Hint '症状：天气面板城市常年停在 IP 解析出来的那个，wxmon.log 每 15 分钟一行 reverse-geo(nominatim) failed。Nominatim 不通时它是唯一来源'
+
+Test-Case STA-024 '静态' '城市名不跟着语言抖（同一地点沿用旧名，真搬城市照旧跟随）' medium {
+    # 2026-12-01 夜里的现象：wxmon.log 里 22:31 `loc: 北京 -> Beijing via ipinfo.io`、
+    # 22:47 又 `loc: Beijing -> 北京 via windows+bigdatacloud` —— 位置一直没动，只是那一轮
+    # 系统定位 + 两家反查同时失手、退回 ipinfo.io 拿了英文名，15 分钟后中文源回来了又改回去。
+    # 面板是中文界面，地名在「北京 / Beijing」之间来回跳，看着像定位坏了。
+    # 判据：位置没变（经纬度各差 < 0.35°）就沿用旧名，坐标与 src 换成最新那份；
+    #      真换了城市必须采纳新值（稳定器只治「换名」，不许把「搬家」按住）。
+    $t = Read-Raw (Join-Path (Get-DshRoot) 'drawer\wxmon.ps1')
+    $grab = {
+        param($code, $fn)
+        $i = $code.IndexOf('function ' + $fn)
+        if ($i -lt 0) { return '' }
+        $j = $code.IndexOf("`nfunction ", $i + 1)
+        if ($j -lt 0) { $j = $code.Length }
+        return $code.Substring($i, $j - $i)
+    }
+    $same = & $grab $t 'Test-SamePlace'
+    $merge = & $grab $t 'Merge-StableCity'
+    if (-not $same) { throw '找不到 Test-SamePlace（没有「同一个地方」的判据，稳定器只能靠猜）' }
+    if (-not $merge) { throw '找不到 Merge-StableCity（城市名仍会中文/英文来回跳）' }
+
+    # 1) 两处都必须接线：启动那一次 + 每 15 分钟重解析那一次（只接一处等于没接）
+    if ($t -notmatch 'Merge-StableCity \$locPrev \$loc') { throw '启动路径没有接名称稳定器（重启后第一轮就会闪英文名）' }
+    if ($t -notmatch 'Merge-StableCity \$loc \$nl') { throw '每 15 分钟重解析那一轮没有接名称稳定器（那正是昨夜抖动发生的地方）' }
+    # 2) 启动路径必须先读缓存（名称记忆），否则「重启后闪英文名」这条路依旧开着
+    $iPrev = $t.IndexOf('$locPrev = Load-Loc')
+    $iRes = $t.IndexOf('$loc = Resolve-Loc')
+    if ($iPrev -lt 0) { throw '启动路径没有先读 wx-loc.json 当名称记忆' }
+    if ($iPrev -gt $iRes) { throw '名称记忆读得太晚（必须在 Resolve-Loc 之前才用得上）' }
+    # 3) 判据本身：经纬度两个方向都要比（只看纬度时，同纬度的两个城市会被当成一个）
+    if ($same -notmatch '\$dlat') { throw 'Test-SamePlace 没有比较纬度' }
+    if ($same -notmatch '\$dlon') { throw 'Test-SamePlace 没有比较经度' }
+    # 阈值要落在「几十公里」这个量级：太小 → 稳定器从不生效（英文名照样闪）；
+    # 太大 → 搬了城市也被按住（面板永远显示旧城市，比抖动更糟）
+    $thr = @([regex]::Matches($same, '\d+\.\d+') | ForEach-Object { [double]$_.Value })
+    if ($thr.Count -eq 0) { throw 'Test-SamePlace 没有阈值（没有阈值就是「永远算同一地点」，换城市也不动）' }
+    $thrMax = ($thr | Measure-Object -Maximum).Maximum
+    if ($thrMax -lt 0.05 -or $thrMax -gt 2) { throw ('Test-SamePlace 的阈值不在 0.05~2 度之间（' + $thrMax + '）：太大换城市也被按住，太小等于没有稳定器') }
+
+    # 活体（函数级）：两个函数取到临时作用域里跑四形态 —— 纯文本断言看不出「按住了坐标」这种错
+    $probe = {
+        param($fSame, $fMerge)
+        $logs = New-Object System.Collections.ArrayList
+        function Write-WxLog([string]$m) { [void]$logs.Add([string]$m) }
+        . ([scriptblock]::Create($fSame))
+        . ([scriptblock]::Create($fMerge))
+        $bj = @{ city = '北京'; lat = 39.8970209; lon = 116.4644713; src = 'windows+bigdatacloud' }
+        # ① 同一地点、英文名 → 沿用旧名，坐标/src 取新的，且恰好一行日志
+        $a = Merge-StableCity $bj @{ city = 'Beijing'; lat = 39.9075; lon = 116.3972; src = 'ipinfo.io' }
+        $logsA = @($logs); $logs.Clear()
+        # ② 真换城市（北京 → 上海，差 800 多公里）→ 必须换名，不许被「稳定」按住
+        $b = Merge-StableCity $bj @{ city = 'Shanghai'; lat = 31.2304; lon = 121.4737; src = 'ipinfo.io' }
+        $logsB = @($logs); $logs.Clear()
+        # ③ 名字相同 → 直接采纳新值（坐标更新），不该记 keep
+        $c = Merge-StableCity $bj @{ city = '北京'; lat = 39.9075; lon = 116.3972; src = 'ipinfo.io' }
+        $logsC = @($logs); $logs.Clear()
+        # ④ 首次解析（无旧值）/ 解析失败（新值为空）→ 原样返回，不许拿空名冒充
+        $d = Merge-StableCity $null @{ city = 'Guangzhou'; lat = 23.13; lon = 113.26; src = 'ipwho.is' }
+        $e = Merge-StableCity $bj $null
+        [pscustomobject]@{ A = $a; B = $b; C = $c; D = $d; E = $e; LogsA = $logsA; LogsB = $logsB; LogsC = $logsC }
+    }
+    $r = & $probe $same $merge
+
+    if (-not $r.A) { throw '同一地点换语言时返回了空值（调用方会退回 IP 定位）' }
+    if ($r.A.city -ne '北京') { throw ('同一地点被英文名覆盖了：' + $r.A.city) }
+    if ([math]::Abs([double]$r.A.lat - 39.9075) -gt 0.0001) { throw '稳定器把坐标也按住了（应当用最新那份：Windows 定位比 IP 准得多）' }
+    if ($r.A.src -ne 'ipinfo.io') { throw ('稳定器把 src 也按住了（应当如实反映这一轮走的哪一家）：' + $r.A.src) }
+    if (@($r.LogsA).Count -ne 1) { throw ('沿用旧名时应当恰好记一行（实际 ' + @($r.LogsA).Count + ' 行）') }
+    if ($r.LogsA[0] -notmatch 'keep') { throw '沿用旧名那行日志里没有 keep（事后分不清「没变」与「本轮拿的是同一个名字」）' }
+
+    if (-not $r.B) { throw '换城市时返回了空值' }
+    if ($r.B.city -ne 'Shanghai') { throw ('换城市被稳定器按住了：' + $r.B.city + '（稳定器只治「换名」，不许把「搬家」按住）') }
+    if (@($r.LogsB).Count -ne 0) { throw '换城市时不该记 keep（那说明判成了同一地点）' }
+
+    if ($r.C.city -ne '北京' -or [math]::Abs([double]$r.C.lat - 39.9075) -gt 0.0001) { throw '名字相同时没有采纳新坐标' }
+    if (@($r.LogsC).Count -ne 0) { throw '名字没变却记了日志（每 15 分钟一行噪音）' }
+
+    if (-not $r.D -or $r.D.city -ne 'Guangzhou') { throw '第一次解析（没有旧值）时没有原样返回' }
+    if ($null -ne $r.E) { throw '解析失败（新值为 $null）时应当返回 $null，调用方靠它保留旧值' }
+
+    '同一地点沿用旧名（坐标/src 照更新）、换城市照旧跟随、名字没变不记日志；四形态活体验过'
+} -Hint '症状：天气面板的城市名在「北京 / Beijing」之间来回跳，而位置根本没动。wxmon.log 里能看到 `loc: 北京 -> Beijing via ipinfo.io` 与反向那一行'

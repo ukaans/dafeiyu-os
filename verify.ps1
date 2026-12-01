@@ -190,6 +190,19 @@ foreach ($smp in @(
         }
         continue
     }
+    # 心跳文件不存在 ≠ 坏了（2026-12-02）：手动重启 wxmon 后 6 秒跑自检，报的是「心跳文件不存在
+    # —— 自愈也没成功，面板会冻在最后一帧」，而进程完全正常 —— 它正卡在首次定位上（系统定位 8s
+    # + 反查 6s/8s + IP 三家，全失手时 40 秒以上）。那段时间里心跳一次都还没写，于是这段判据
+    # 既冤枉了采样进程，又给出一个查不下去的结论。先看进程多大：刚起 300 秒内只记 info。
+    # （ensure-all 的采样段对「pid 在、心跳文件不在」是零动作，不会因此杀掉它。）
+    if ($alive -and $age -lt 0) {
+        $procAge = -1
+        try { $procAge = [int]((Get-Date) - (Get-Process -Id $spid -ErrorAction Stop).StartTime).TotalSeconds } catch { $procAge = -1 }
+        if ($procAge -ge 0 -and $procAge -le 300) {
+            Info ($nm + " 刚起 " + $procAge + " 秒，还没写第一份心跳（首次定位最长 40 秒），等一轮再看")
+            continue
+        }
+    }
     $bits = @()
     if (-not $alive) {
         if ($spid -gt 0) { $bits += ("进程不在（pid=" + $spid + " 已死）") } else { $bits += '进程不在（没有 pid 记录）' }

@@ -1374,3 +1374,104 @@ Test-Case RES-025 '健壮' '天气取数失败要留痕（源挂了不许只剩�
 
     '失败首条必记 + 限流 30 分钟 + 恢复留痕；沙箱活体：连不上时只记 1 行，上次正文原样保留、ts 照旧前进'
 } -Hint '症状：天气面板的温度一整天不动，但 wx-data.js 的 mtime 是新的、wxmon.hb 也是新鲜的（自检说它健康）。看 wxmon.log 有没有 weather: fetch failed'
+
+Test-Case RES-026 '健壮' '采样进程刚起时不许误报「心跳不存在」' medium {
+    # 2026-12-02 02:12 实测：手动重启 wxmon 后 6 秒跑 verify.ps1，报
+    #   [FAIL] wxmon 不健康（心跳文件不存在）—— 自愈也没成功，面板会冻在最后一帧
+    # 而进程完全正常 —— 它正卡在首次定位上（系统定位 8s + 反查 6s/8s + IP 三家，全失手时
+    # 40 秒以上），这段窗口里一份心跳都还没写。同一个洞还有第二面：ensure-all 的采样段对
+    # 「pid 在、心跳文件不在」是零动作（$spAge=-1，两个分支都不进）—— 真卡死在首次定位里，
+    # 反而永远没人管。修法：pid 落盘那一刻就先写一份心跳，之后每轮照旧刷新。
+    $root = Get-DshRoot
+    $wx = Read-Raw (Join-Path $root 'drawer\wxmon.ps1')
+    $vrf = Read-Raw (Join-Path $root 'verify.ps1')
+
+    # 1) 静态：第一次心跳必须在 Resolve-Loc 之前（写晚了那 10~40 秒照样是空窗），循环里还要继续刷
+    $iFn = $wx.IndexOf('function Write-WxHb')
+    if ($iFn -lt 0) { throw 'wxmon.ps1 里没有 Write-WxHb（心跳还只写在循环里，启动窗口一份都没有）' }
+    $iPid = $wx.IndexOf('[System.IO.File]::WriteAllText($pidFile, "$PID")')
+    if ($iPid -lt 0) { throw '找不到写 wxmon.pid 的那一行（判据要按它定位第一次心跳）' }
+    $iFirst = $wx.IndexOf('Write-WxHb', $iPid)
+    $iRes = $wx.IndexOf('$loc = Resolve-Loc')
+    if ($iFirst -lt 0 -or $iRes -lt 0) { throw '找不到第一次心跳调用，或找不到 Resolve-Loc' }
+    if ($iFirst -lt $iPid) { throw '第一次心跳写在了 pid 落盘之前（判活的一方那时还看不到这个进程）' }
+    if ($iFirst -gt $iRes) { throw '第一次心跳不在「pid 落盘之后、Resolve-Loc 之前」（写晚了：首次定位那 10~40 秒仍是「没心跳」的窗口）' }
+    if (([regex]::Matches($wx, 'Write-WxHb')).Count -lt 3) { throw '心跳只剩一处调用（应当有：定义 + 启动那一刻 + 每轮）' }
+
+    # 2) 静态：verify 要认「刚起」这回事，而且宽限必须有上界
+    if ($vrf -notmatch '还没写第一份心跳') { throw 'verify.ps1 对「pid 在、心跳文件不在」仍然直接判 FAIL（那正是误报现场）' }
+    if ($vrf -notmatch 'StartTime') { throw 'verify.ps1 没看进程启动时间（判不出「刚起」与「真的不动」）' }
+    if ($vrf -notmatch '\$procAge\s+-le\s+300') { throw 'verify.ps1 的「刚起」宽限没有上界（超过 300 秒就该判 FAIL，否则心跳永远没有也能全绿）' }
+    $iInfo = $vrf.IndexOf('还没写第一份心跳')
+    $iBad = $vrf.IndexOf('Bad ($nm + " 不健康')
+    if ($iBad -lt 0) { throw 'verify.ps1 里找不到采样段的 Bad 调用（判据取错了段）' }
+    if ($iInfo -gt $iBad) { throw '「刚起」分支写在判 FAIL 之后（等于没生效）' }
+
+    # 3) 活体 A：把沙箱副本的启动路径「卡住」（Resolve-Loc 换成 sleep），心跳必须在这之前落盘。
+    #    不依赖网络，也不碰真实 wxmon（互斥体加 _HB 后缀）。
+    $tmp = Join-Path $env:TEMP ('dsh_hbearly_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    $app = Join-Path $tmp 'DesktopPage'
+    $wall = Join-Path $tmp 'wall'
+    [void](New-Item -ItemType Directory -Path $app -Force)
+    [void](New-Item -ItemType Directory -Path $wall -Force)
+    $child = $null
+    try {
+        [System.IO.File]::WriteAllText((Join-Path $wall 'index.html'), '<html></html>')
+        [System.IO.File]::WriteAllText((Join-Path $wall 'dsh.js'), '//probe')
+        if (([regex]::Matches($wx, [regex]::Escape('$loc = Resolve-Loc'))).Count -lt 1) { throw '副本里找不到 Resolve-Loc（无法模拟慢启动）' }
+        $code = $wx -replace [regex]::Escape('Global\DesktopPage_wxmon'), 'Global\DesktopPage_wxmon_HB'
+        $code = $code.Replace('$loc = Resolve-Loc', 'Start-Sleep -Seconds 25')
+        $sbx = Join-Path $tmp 'wxmon.ps1'
+        [System.IO.File]::WriteAllText($sbx, $code, (New-Object System.Text.UTF8Encoding($true)))
+        $wrap = Join-Path $tmp 'run.ps1'
+        $wrapCode = '$env:LOCALAPPDATA = ' + "'" + $tmp + "'" + "`r`n" +
+                    '$env:DSH_WALLPAPER = ' + "'" + $wall + "'" + "`r`n" +
+                    '& ' + "'" + $sbx + "'" + ' -Interval 2' + "`r`n"
+        [System.IO.File]::WriteAllText($wrap, $wrapCode, (New-Object System.Text.UTF8Encoding($true)))
+        $child = Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden -PassThru `
+            -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $wrap)
+        $hb = Join-Path $app 'wxmon.hb'
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        while ($sw.Elapsed.TotalSeconds -lt 8) {
+            if (Test-Path -LiteralPath $hb) { break }
+            Start-Sleep -Milliseconds 200
+        }
+        if (-not (Test-Path -LiteralPath $hb)) {
+            throw ('启动路径被卡住时 8 秒内没有心跳（实测 ' + [int]$sw.Elapsed.TotalSeconds + 's）—— 那 10~40 秒窗口里 verify 会报「心跳文件不存在」')
+        }
+    } finally {
+        if ($child) { try { Stop-Process -Id $child.Id -Force -ErrorAction SilentlyContinue } catch { } }
+        try { [System.IO.Directory]::Delete($tmp, $true) } catch { }
+    }
+
+    # 4) 活体 B：真跑一遍 verify.ps1（-InstallDir 指沙箱），伪造「pid 在、心跳文件不在」两形态
+    $tmp2 = Join-Path $env:TEMP ('dsh_vfyhb_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    [void](New-Item -ItemType Directory -Path $tmp2 -Force)
+    $young = $null
+    try {
+        $young = Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden -PassThru `
+            -ArgumentList @('-NoProfile', '-Command', 'Start-Sleep -Seconds 120')
+        Start-Sleep -Milliseconds 500
+        [System.IO.File]::WriteAllText((Join-Path $tmp2 'wxmon.pid'), "$($young.Id)")
+        $o1 = & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'verify.ps1') -InstallDir $tmp2 2>&1 | Out-String
+        $txt1 = (($o1 -split "`r?`n" | Where-Object { $_ -match 'wxmon ' }) -join ' / ')
+        if ($txt1 -notmatch '还没写第一份心跳') { throw ('刚起的采样进程没有被认成「刚起」（应当只记 info）：' + $txt1) }
+        if ($txt1 -match '\[FAIL\]') { throw ('刚起的采样进程被判 FAIL：' + $txt1) }
+
+        # 宽限必须有上界：老进程 + 没有心跳 → 必须仍然 FAIL
+        $boot = -1
+        try { $boot = [int]((Get-Date) - (Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime).TotalSeconds } catch { $boot = -1 }
+        $oldProc = Get-Process | Where-Object { try { ((Get-Date) - $_.StartTime).TotalSeconds -gt 600 } catch { $false } } | Select-Object -First 1
+        if ($boot -gt 1200 -and $oldProc) {
+            [System.IO.File]::WriteAllText((Join-Path $tmp2 'wxmon.pid'), "$($oldProc.Id)")
+            $o2 = & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'verify.ps1') -InstallDir $tmp2 2>&1 | Out-String
+            $txt2 = (($o2 -split "`r?`n" | Where-Object { $_ -match 'wxmon ' }) -join ' / ')
+            if ($txt2 -notmatch '\[FAIL\]') { throw ('老进程丢了心跳却仍不报错（宽限没有上界，心跳永远没有也能全绿）：' + $txt2) }
+        }
+    } finally {
+        if ($young) { try { Stop-Process -Id $young.Id -Force -ErrorAction SilentlyContinue } catch { } }
+        try { [System.IO.Directory]::Delete($tmp2, $true) } catch { }
+    }
+
+    'pid 落盘即写第一份心跳（沙箱里把首次定位卡住 25 秒，8 秒内仍看到心跳）；verify 对「刚起」只记 info、对老进程照旧 FAIL'
+} -Hint '症状：刚重启采样进程那半分钟里跑 verify.ps1，报「wxmon 不健康（心跳文件不存在）—— 自愈也没成功」，而进程其实在正常跑首次定位'

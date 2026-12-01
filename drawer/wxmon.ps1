@@ -5,7 +5,24 @@ $mtx = New-Object System.Threading.Mutex($false, 'Global\DesktopPage_wxmon')
 if (-not $mtx.WaitOne(0)) { exit 0 }
 $pidFile = Join-Path $env:LOCALAPPDATA 'DesktopPage\wxmon.pid'
 $hbFile  = Join-Path $env:LOCALAPPDATA 'DesktopPage\wxmon.hb'
+
+function Write-WxHb {
+    # 心跳（2026-11-24 新增，2026-12-02 提前到启动那一刻）：ensure-all 靠「pid 在 + 心跳新鲜」
+    # 区分「活着」与「卡在某个调用里」（实测那次 wxmon 进程还在、wx-data.js 12 小时没写）。
+    # 为什么必须在第一轮取数之前先写一次：启动要先定位 —— 系统定位 8s + 反查 6s/8s + IP 三家，
+    # 全失手时能拖到 40 秒以上，这段窗口里**进程已经起来了但一份心跳都没有**，于是
+    #   · verify.ps1 直接判「心跳文件不存在 → 自愈也没成功」（实测 2026-12-02 02:12，进程明明正常）；
+    #   · ensure-all 的 $spAge 是 -1，两个分支都不进 —— 真卡死在首次定位里反而永远没人管。
+    # 先写一次就把这两件事一起收掉：pid 还在 = 心跳至少有一份，之后每轮刷新。
+    try {
+        [System.IO.File]::WriteAllText($hbFile + '.tmp',
+            ("ts=" + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + "`r`n"),
+            (New-Object System.Text.UTF8Encoding($false)))
+        Move-Item -LiteralPath ($hbFile + '.tmp') -Destination $hbFile -Force
+    } catch { }
+}
 [System.IO.File]::WriteAllText($pidFile, "$PID")
+Write-WxHb          # 先写心跳再出网：首次定位最长 40 秒
 $ErrorActionPreference = 'SilentlyContinue'
 $ProgressPreference = 'SilentlyContinue'
 
@@ -118,6 +135,7 @@ function Write-WxLog([string]$msg) {
         [System.IO.File]::AppendAllText($wxLogFile, $line, (New-Object System.Text.UTF8Encoding($false)))
     } catch { }
 }
+
 
 function Get-IpLocJson([string]$url) {
     Invoke-RestMethod -TimeoutSec 12 -Uri $url -Headers @{ 'User-Agent' = 'DesktopPage/1.0' }
@@ -245,6 +263,36 @@ function Get-CityFromLatLon([double]$la, [double]$lo) {
     return $null
 }
 
+function Test-SamePlace($a, $b) {
+    # 「同一个地方」的判据：经纬度各差 < 0.35°（约 30~40 km）。
+    # 存在的理由只有一个 —— 把「换了个城市」与「同一个城市换了个名字」分开：
+    # 前者必须让面板跟着变；后者只会让地名在中文/英文之间来回跳
+    #（wxmon.log 2026-12-01 22:31 `北京 -> Beijing via ipinfo.io`，22:47 又 `Beijing -> 北京`）。
+    if (-not $a -or -not $b) { return $false }
+    try {
+        $dlat = [math]::Abs([double]$a.lat - [double]$b.lat)
+        $dlon = [math]::Abs([double]$a.lon - [double]$b.lon)
+    } catch { return $false }
+    return (($dlat -lt 0.35) -and ($dlon -lt 0.35))
+}
+
+function Merge-StableCity($old, $new) {
+    # 名称稳定器（2026-12-02）：位置没变就沿用旧名，坐标与来源换成最新那一份。
+    #   为什么不「一律信新名」：面板是中文界面，而 ipinfo.io 只给英文名 —— 系统定位或反查
+    #   偶发失手的那些轮次里城市会被写成 Beijing，15 分钟后第一个能给中文的源又改回北京，
+    #   屏幕上的地名来回跳（比一直显示英文更糟：看着像定位坏了）。
+    #   为什么不「整份沿用旧值」：坐标越新越准（Windows 定位实测 76m，IP 几十公里），
+    #   天气就是按坐标取的 —— 名字稳定、坐标照更新，两边的代价都最小。
+    #   真换了城市（坐标差 > 0.35°）一律采纳新值：稳定器只治「换名」，不许把「搬家」按住不动。
+    if (-not $new) { return $null }
+    if (-not $old) { return $new }
+    if ($new.city -eq $old.city) { return $new }
+    if (-not (Test-SamePlace $old $new)) { return $new }
+    Write-WxLog ('loc: keep ' + $old.city + ' (' + $new.city + ' via ' + $new.src + ', same place, name held)')
+    $new.city = $old.city
+    return $new
+}
+
 function Resolve-Loc {
     # 顺序：Windows 系统定位（准）→ IP 定位（兜底）。两边都失败返回 $null，调用方保留旧值。
     $w = Get-WinLoc
@@ -283,10 +331,12 @@ function Get-WeatherUrl($l) {
         "&daily=precipitation_probability_max,temperature_2m_max,temperature_2m_min&forecast_days=1&timezone=Asia%2FShanghai"
 }
 
+$locPrev = Load-Loc
 $loc = Resolve-Loc
 $locAt = [DateTime]::UtcNow
+if ($loc) { $loc = Merge-StableCity $locPrev $loc }
 if (-not $loc) {
-    $loc = Load-Loc
+    $loc = $locPrev
     if ($loc) { Write-WxLog ('loc: resolve failed at startup, using cache ' + $loc.city) }
 }
 if (-not $loc) {
@@ -343,6 +393,7 @@ while ($true) {
     if (([DateTime]::UtcNow - $locAt).TotalSeconds -gt $LOC_TTL) {
         $nl = Resolve-Loc
         if ($nl) {
+            $nl = Merge-StableCity $loc $nl
             if ($nl.city -ne $loc.city) { Write-WxLog ('loc: ' + $loc.city + ' -> ' + $nl.city + ' via ' + $nl.src) }
             $loc = $nl
             Save-Loc $loc
@@ -421,12 +472,7 @@ while ($true) {
     # 「活着」与「卡在某个调用里」。实测那次 wxmon 进程还在、wx-data.js 12 小时没写 ——
     # 采样循环卡在一个没有超时的调用里（-TimeoutSec 管不到 DNS 解析），日志一行不写、
     # 天气面板冻在前一晚的温度上；只有心跳能让 2 分钟兜底巡检看出「它不动了」。
-    try {
-        [System.IO.File]::WriteAllText($hbFile + '.tmp',
-            ("ts=" + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + "`r`n"),
-            (New-Object System.Text.UTF8Encoding($false)))
-        Move-Item -LiteralPath ($hbFile + '.tmp') -Destination $hbFile -Force
-    } catch { }
+    Write-WxHb
 
     # 睡到「墙钟上的截止时刻」，不再用 Start-Sleep -Seconds $Interval（2026-11-25 修复）：
     # 系统睡眠会冻结 Start-Sleep 的计时器，醒来后它还要把「剩余时间」睡完 —— 实测 00:21 睡下、
