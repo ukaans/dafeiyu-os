@@ -4,7 +4,25 @@
 $mtx = New-Object System.Threading.Mutex($false, 'Global\DesktopPage_wxmon')
 if (-not $mtx.WaitOne(0)) { exit 0 }
 $pidFile = Join-Path $env:LOCALAPPDATA 'DesktopPage\wxmon.pid'
+$hbFile  = Join-Path $env:LOCALAPPDATA 'DesktopPage\wxmon.hb'
+
+function Write-WxHb {
+    # 心跳（2026-11-24 新增，2026-12-02 提前到启动那一刻）：ensure-all 靠「pid 在 + 心跳新鲜」
+    # 区分「活着」与「卡在某个调用里」（实测那次 wxmon 进程还在、wx-data.js 12 小时没写）。
+    # 为什么必须在第一轮取数之前先写一次：启动要先定位 —— 系统定位 8s + 反查 6s/8s + IP 三家，
+    # 全失手时能拖到 40 秒以上，这段窗口里**进程已经起来了但一份心跳都没有**，于是
+    #   · verify.ps1 直接判「心跳文件不存在 → 自愈也没成功」（实测 2026-12-02 02:12，进程明明正常）；
+    #   · ensure-all 的 $spAge 是 -1，两个分支都不进 —— 真卡死在首次定位里反而永远没人管。
+    # 先写一次就把这两件事一起收掉：pid 还在 = 心跳至少有一份，之后每轮刷新。
+    try {
+        [System.IO.File]::WriteAllText($hbFile + '.tmp',
+            ("ts=" + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + "`r`n"),
+            (New-Object System.Text.UTF8Encoding($false)))
+        Move-Item -LiteralPath ($hbFile + '.tmp') -Destination $hbFile -Force
+    } catch { }
+}
 [System.IO.File]::WriteAllText($pidFile, "$PID")
+Write-WxHb          # 先写心跳再出网：首次定位最长 40 秒
 $ErrorActionPreference = 'SilentlyContinue'
 $ProgressPreference = 'SilentlyContinue'
 
@@ -118,6 +136,7 @@ function Write-WxLog([string]$msg) {
     } catch { }
 }
 
+
 function Get-IpLocJson([string]$url) {
     Invoke-RestMethod -TimeoutSec 12 -Uri $url -Headers @{ 'User-Agent' = 'DesktopPage/1.0' }
 }
@@ -183,12 +202,13 @@ function Get-WinLoc {
     }
 }
 
-function Get-CityFromLatLon([double]$la, [double]$lo) {
-    # Windows 只给坐标；城市名要反向地理编码。用 OpenStreetMap Nominatim：免费、无 key，
-    # 要求带 UA、≤1 次/秒 —— 我们最多 15 分钟一次，远低于限制。
+function Get-CityFromNominatim([double]$la, [double]$lo) {
+    # OpenStreetMap Nominatim：免费、无 key，要求带 UA、<=1 次/秒（我们最多 15 分钟一次，远低于限制）。
+    # 本机实测常年不可用（2026-12-01 前一整夜连续 20+ 轮全是 12s「操作超时」），
+    # 所以它只能当**第一选择**，不能当唯一选择 —— 否则下面的坐标永远换不出城市名。
     try {
         $u = "https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=$la&lon=$lo&accept-language=zh-CN&zoom=10"
-        $r = Invoke-RestMethod -TimeoutSec 12 -Uri $u -Headers @{ 'User-Agent' = 'DesktopPage/1.0 (desktop drawer weather)' }
+        $r = Invoke-RestMethod -TimeoutSec 6 -Uri $u -Headers @{ 'User-Agent' = 'DesktopPage/1.0 (desktop drawer weather)' }
         $city = ''
         # 中文结果里 address.city 常是「区」（天河区），真正的市藏在 display_name（…, 广州市, 广东省, …）
         if ($r.display_name) {
@@ -203,20 +223,82 @@ function Get-CityFromLatLon([double]$la, [double]$lo) {
             }
         }
         if (-not $city -and $r.name) { $city = [string]$r.name }
-        if ($city) { $city = $city -replace '市$', '' }
-        return $city
+        if ($city) { return ($city -replace '市$', '') }
+        return ''
     } catch {
-        Write-WxLog ('reverse-geo failed: ' + $_.Exception.Message)
+        Write-WxLog ('reverse-geo(nominatim) failed: ' + $_.Exception.Message)
         return ''
     }
+}
+
+function Get-CityFromBdc([double]$la, [double]$lo) {
+    # BigDataCloud 的 reverse-geocode-client：无 key、不挑 UA，本机实测 0.7s 返回中文（city=广州市）。
+    # 存在的理由：Nominatim 一旦不可达，「Windows 定位拿到坐标 -> 换不出城市名 -> 退回 IP 定位」
+    # 就变成**永久**状态 —— 系统定位这条最准的路等于白拿，城市只能来自 IP（11-14 实测 IP=香港、
+    # 系统定位=广州，差着一千多公里）。日志里只会剩一行 `winloc: got fix but reverse-geo gave no city`。
+    try {
+        $u = "https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=$la&longitude=$lo&localityLanguage=zh"
+        $r = Invoke-RestMethod -TimeoutSec 8 -Uri $u -Headers @{ 'User-Agent' = 'DesktopPage/1.0 (desktop drawer weather)' }
+        $city = ''
+        if ($r.city) { $city = [string]$r.city }
+        elseif ($r.locality) { $city = [string]$r.locality }
+        if (-not $city -and $r.principalSubdivision) { $city = [string]$r.principalSubdivision }
+        if ($city) { return ($city -replace '市$', '' -replace '省$', '') }
+        return ''
+    } catch {
+        Write-WxLog ('reverse-geo(bigdatacloud) failed: ' + $_.Exception.Message)
+        return ''
+    }
+}
+
+function Get-CityFromLatLon([double]$la, [double]$lo) {
+    # 两家按顺序试：Nominatim（OSM 官方、覆盖最好）-> BigDataCloud（本机可用、亚秒级）。
+    # 顺序不能反：Nominatim 一般能落到「市」这一级，BigDataCloud 在部分坐标上只到区/省。
+    # 返回 @{ city; src } 或 $null —— src 必须诚实：日志里那行 `via …` 是排障唯一的入口，
+    # 2026-12-01 之前它写死成 'windows+nominatim'，而实际可能一次都没走通 Nominatim。
+    $c = Get-CityFromNominatim $la $lo
+    if ($c) { return @{ city = $c; src = 'nominatim' } }
+    $c = Get-CityFromBdc $la $lo
+    if ($c) { return @{ city = $c; src = 'bigdatacloud' } }
+    return $null
+}
+
+function Test-SamePlace($a, $b) {
+    # 「同一个地方」的判据：经纬度各差 < 0.35°（约 30~40 km）。
+    # 存在的理由只有一个 —— 把「换了个城市」与「同一个城市换了个名字」分开：
+    # 前者必须让面板跟着变；后者只会让地名在中文/英文之间来回跳
+    #（wxmon.log 2026-12-01 22:31 `北京 -> Beijing via ipinfo.io`，22:47 又 `Beijing -> 北京`）。
+    if (-not $a -or -not $b) { return $false }
+    try {
+        $dlat = [math]::Abs([double]$a.lat - [double]$b.lat)
+        $dlon = [math]::Abs([double]$a.lon - [double]$b.lon)
+    } catch { return $false }
+    return (($dlat -lt 0.35) -and ($dlon -lt 0.35))
+}
+
+function Merge-StableCity($old, $new) {
+    # 名称稳定器（2026-12-02）：位置没变就沿用旧名，坐标与来源换成最新那一份。
+    #   为什么不「一律信新名」：面板是中文界面，而 ipinfo.io 只给英文名 —— 系统定位或反查
+    #   偶发失手的那些轮次里城市会被写成 Beijing，15 分钟后第一个能给中文的源又改回北京，
+    #   屏幕上的地名来回跳（比一直显示英文更糟：看着像定位坏了）。
+    #   为什么不「整份沿用旧值」：坐标越新越准（Windows 定位实测 76m，IP 几十公里），
+    #   天气就是按坐标取的 —— 名字稳定、坐标照更新，两边的代价都最小。
+    #   真换了城市（坐标差 > 0.35°）一律采纳新值：稳定器只治「换名」，不许把「搬家」按住不动。
+    if (-not $new) { return $null }
+    if (-not $old) { return $new }
+    if ($new.city -eq $old.city) { return $new }
+    if (-not (Test-SamePlace $old $new)) { return $new }
+    Write-WxLog ('loc: keep ' + $old.city + ' (' + $new.city + ' via ' + $new.src + ', same place, name held)')
+    $new.city = $old.city
+    return $new
 }
 
 function Resolve-Loc {
     # 顺序：Windows 系统定位（准）→ IP 定位（兜底）。两边都失败返回 $null，调用方保留旧值。
     $w = Get-WinLoc
     if ($w) {
-        $c = Get-CityFromLatLon $w.lat $w.lon
-        if ($c) { return @{ city = $c; lat = $w.lat; lon = $w.lon; src = 'windows+nominatim' } }
+        $r = Get-CityFromLatLon $w.lat $w.lon
+        if ($r) { return @{ city = $r.city; lat = $w.lat; lon = $w.lon; src = ('windows+' + $r.src) } }
         Write-WxLog 'winloc: got fix but reverse-geo gave no city, fallback to IP'
     }
     return Resolve-IpLoc
@@ -249,10 +331,12 @@ function Get-WeatherUrl($l) {
         "&daily=precipitation_probability_max,temperature_2m_max,temperature_2m_min&forecast_days=1&timezone=Asia%2FShanghai"
 }
 
+$locPrev = Load-Loc
 $loc = Resolve-Loc
 $locAt = [DateTime]::UtcNow
+if ($loc) { $loc = Merge-StableCity $locPrev $loc }
 if (-not $loc) {
-    $loc = Load-Loc
+    $loc = $locPrev
     if ($loc) { Write-WxLog ('loc: resolve failed at startup, using cache ' + $loc.city) }
 }
 if (-not $loc) {
@@ -279,11 +363,37 @@ try {
     }
 } catch { }
 
+# 写盘失败计数器 + 壁纸目录复核间隔（2026-11-30）：wxmon 300s 一轮，失败时每轮记一行就够，
+# 不需要限流；目录复核是为了「Lively 换了一份副本」——旧目录还在、写还是成功的，只是没人读了。
+$writeFailN = 0
+# 取数失败计数器（2026-12-01）：失败分支只把 ts 刷一遍、正文原样重写 —— 这本身是对的
+#（壁纸不会卡在旧值上），但它是**静默**的：天气源挂了三个小时，wxmon.log 一行不写，
+# 而 wx-data.js 的 mtime 每 5 分钟照旧前进（RES-009 与 verify.ps1 都判健康），
+# 屏幕上只有一个不再变化的 upd。所以：首失败必记、之后每 30 分钟记一行、恢复时记一次。
+$weatherFailN = 0
+$lastWxFailLog = [DateTime]::MinValue
+$resolveEvery = 600
+$nextResolve = (Get-Date).AddSeconds($resolveEvery)
+# 启动即留痕（pid + 壁纸目录）：与 hwmon 同一套，「在往哪个目录写」不用猜
+Write-WxLog ('start pid=' + $PID + ' dir=' + $dir)
+
 while ($true) {
+    # 壁纸目录复核：新目录必须真有 dsh.js 才切（解析兜底的 dsqq0001.ab1 在别的机器上可能不存在）
+    if ((Get-Date) -ge $nextResolve) {
+        $nextResolve = (Get-Date).AddSeconds($resolveEvery)
+        $newDir = Resolve-WallpaperDir
+        if ($newDir -and ($newDir -ne $dir) -and (Test-Path -LiteralPath (Join-Path $newDir 'dsh.js'))) {
+            Write-WxLog ('dir: ' + $dir + ' -> ' + $newDir)
+            $dir = $newDir
+            $outFile = Join-Path $dir 'wx-data.js'
+            $tmpFile = Join-Path $dir 'wx-data.tmp'
+        }
+    }
     # 到点重解析位置：换城市 / 挂代理 之后不用重启进程也能跟上；失败保留上次结果
     if (([DateTime]::UtcNow - $locAt).TotalSeconds -gt $LOC_TTL) {
         $nl = Resolve-Loc
         if ($nl) {
+            $nl = Merge-StableCity $loc $nl
             if ($nl.city -ne $loc.city) { Write-WxLog ('loc: ' + $loc.city + ' -> ' + $nl.city + ' via ' + $nl.src) }
             $loc = $nl
             Save-Loc $loc
@@ -319,19 +429,63 @@ while ($true) {
         $js = "/* generated by wxmon.ps1 */`n" +
             "window.__WX = { ts: $ts, city: '$(ConvertTo-JsString $city)', temp: $temp, feels: $feels, hum: $hum, rain: $rain, cond: '$(ConvertTo-JsString $cond)', dress: '$(ConvertTo-JsString $dress)', tmin: $tmin, tmax: $tmax, upd: '$upd' };`n"
         $lastOk = $js
+        if ($weatherFailN -gt 0) {
+            Write-WxLog ('weather: recovered after ' + $weatherFailN + ' failed round(s)')
+            $weatherFailN = 0
+        }
     } catch {
+        $weatherFailN++
+        if ($weatherFailN -eq 1 -or ((Get-Date) - $lastWxFailLog).TotalMinutes -ge 30) {
+            $lastWxFailLog = Get-Date
+            Write-WxLog ('weather: fetch failed (n=' + $weatherFailN + '): ' + $_.Exception.Message + ' url=' + $weatherUrl)
+        }
         # 取不到就用上次的数据重写一遍（保证 ts 变化，壁纸不会卡在旧值上）
         if ($lastOk) {
             $js = $lastOk -replace 'ts: \d+', ('ts: ' + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())
+        } elseif ($weatherFailN -eq 1) {
+            Write-WxLog 'weather: fetch failed and no cached payload - panel keeps the previous file'
         }
     }
 
     if ($js) {
+        $wOk = $false
         try {
             [System.IO.File]::WriteAllText($tmpFile, $js, (New-Object System.Text.UTF8Encoding($false)))
-            Move-Item -LiteralPath $tmpFile -Destination $outFile -Force
-        } catch { }
+            # -ErrorAction Stop 不能省：本脚本 $ErrorActionPreference 是 SilentlyContinue，
+            # 不加它时 Move-Item 失败会被静默吞掉，看起来像「写成功了」（面板冻住却无一行日志）。
+            Move-Item -LiteralPath $tmpFile -Destination $outFile -Force -ErrorAction Stop
+            $wOk = $true
+        } catch {
+            Write-WxLog ('write failed: ' + $_.Exception.Message + ' file=' + $outFile)
+        }
+        if ($wOk) {
+            if ($writeFailN -gt 0) {
+                Write-WxLog ('write ok (recovered after ' + $writeFailN + ' failed round(s))')
+                $writeFailN = 0
+            }
+        } else {
+            $writeFailN++
+        }
     }
 
-    Start-Sleep -Seconds $Interval
+    # 每轮写一次心跳（2026-11-24 新增）：ensure-all.ps1 靠「pid 在 + 心跳新鲜」区分
+    # 「活着」与「卡在某个调用里」。实测那次 wxmon 进程还在、wx-data.js 12 小时没写 ——
+    # 采样循环卡在一个没有超时的调用里（-TimeoutSec 管不到 DNS 解析），日志一行不写、
+    # 天气面板冻在前一晚的温度上；只有心跳能让 2 分钟兜底巡检看出「它不动了」。
+    Write-WxHb
+
+    # 睡到「墙钟上的截止时刻」，不再用 Start-Sleep -Seconds $Interval（2026-11-25 修复）：
+    # 系统睡眠会冻结 Start-Sleep 的计时器，醒来后它还要把「剩余时间」睡完 —— 实测 00:21 睡下、
+    # 12:31:49 唤醒，wx-data.js 到 12:34 才更新，天气面板在唤醒后两分半里显示的是昨晚的温度。
+    # 改成每 5 秒看一眼墙钟：睡多久都不影响，唤醒后最多 5 秒就进入下一轮（RES-021 咬住）。
+    $deadline = (Get-Date).AddSeconds($Interval)
+    $roundEnd = Get-Date
+    while ($true) {
+        $left = ($deadline - (Get-Date)).TotalSeconds
+        if ($left -le 0) { break }
+        if ($left -gt 5) { Start-Sleep -Seconds 5 } else { Start-Sleep -Milliseconds 300 }
+    }
+    # 睡过头（合盖 / 睡眠 / 休眠）要留痕：否则「醒来数据是旧的」只能靠猜
+    $gap = [int]((Get-Date) - $roundEnd).TotalSeconds
+    if ($gap -gt ($Interval + 120)) { Write-WxLog ('wake gap ' + $gap + 's, refreshing now') }
 }

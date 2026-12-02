@@ -130,6 +130,21 @@ function DrawerAlive {
         try { $nm = (Get-Process -Id $dp).ProcessName } catch { }
         if ($nm -like 'AutoHotkey*') { return $true }
     }
+    # 兜底二（2026-11-24）：抽屉要到启动末段才写 drawer.pid（前面 LoadItems / RestoreIconState
+    # 还要走代理，实测 40 秒以上），这段窗口里 pid 文件已被上一实例的 OnExit 删掉、gDrawer
+    # 也还没建 —— 旧判据直接判死，于是每 2 分钟拉一个新实例。11-23 21:33:03 就是这样起了
+    # 第二份，两份并存 15 小时（announce 每 30 秒互相覆盖，桥在两个 hwnd 之间来回切）。
+    # 给「刚起来、还没自报家门」的实例 120 秒宽限，与 agent-watch.ps1 的 45 秒宽限同一个思路。
+    $starting = @()
+    try {
+        $starting = @(Get-Process -Name 'AutoHotkey64' -ErrorAction SilentlyContinue |
+            Where-Object { ((Get-Date) - $_.StartTime).TotalSeconds -lt 120 })
+    } catch { $starting = @() }
+    if ($starting.Count -gt 0) {
+        $age = [int]((Get-Date) - $starting[0].StartTime).TotalSeconds
+        Log ('ensure: drawer starting (pid=' + $starting[0].Id + ', age=' + $age + 's), left alone')
+        return $true
+    }
     return $false
 }
 
@@ -142,8 +157,20 @@ function Test-Mutex([string]$name) {
     } catch { return $false }
 }
 
-# 1) 抽屉
-if (-not (DrawerAlive)) {
+# >>> SessionGuard patch A >>>
+# 游戏守卫（SessionGuard.exe）运行期间不补抽屉：反作弊在跑，AutoHotkey 必须保持退出。
+# 标记由守卫每 5s 刷新；>120s 视为陈旧（守卫已死），走正常补抽屉流程，避免永久锁死。
+$guardFlagF = Join-Path $appDir 'game-guard.on'
+$guardActive = $false
+try {
+    if (Test-Path $guardFlagF) {
+        $guardAge = ((Get-Date) - (Get-Item $guardFlagF).LastWriteTime).TotalSeconds
+        if ($guardAge -lt 120) { $guardActive = $true }
+    }
+} catch { $guardActive = $false }
+if ($guardActive) {
+    if (-not (DrawerAlive)) { Log 'ensure: drawer down but game guard active, skipped' }
+} elseif (-not (DrawerAlive)) {
     if ((Test-Path $ahkExe) -and (Test-Path $ahkScript)) {
         StartHidden $ahkExe @(('"' + $ahkScript + '"'))
         Log 'ensure: drawer was down, started'
@@ -151,6 +178,7 @@ if (-not (DrawerAlive)) {
         Log 'ensure: drawer down and files missing'
     }
 }
+# <<< SessionGuard patch A <<<
 
 # 1b) 滚轮桥（wheel-bridge.ps1 → 由 powershell.exe 承载）
 # 为什么要有它：本机 AHK 进程的鼠标通道会整条哑掉（WheelDown/WheelUp 热键不触发、
@@ -271,6 +299,49 @@ if (-not (ProcAlive $agentPid)) {
 } elseif (-not (AgentHealthy)) {
     Log ('ensure: agent alive but unhealthy (pid=' + $agentPid + '), left to watch')
 }
+# 3b) 采样进程（wxmon 300s 一轮 / hwmon 2s 一轮）—— 2026-11-24 新增，2026-11-26 扩到 hwmon
+# 为什么：本脚本管抽屉、代理、看门狗、桥、守卫，唯独采样脚本没人管。它们死了面板就冻在
+# 最后一帧；更糟的是「进程还在、循环卡住」用 pid 完全看不出来 —— 2026-11-24 实测 wxmon 活了
+# 12 小时、wx-data.js 一个字节没写（卡在一个没有超时的调用里，-TimeoutSec 管不到 DNS）。
+# 判据（逐条按各自周期）：pid 不在 → 拉起；pid 在但心跳超过阈值 → 杀掉重拉。
+# 阈值必须跟着周期走：wxmon 300s×3 = 900s；hwmon 2s 一轮，用 180s（90 轮）而不是 6s ——
+# 满载时单轮偶尔慢几秒是常态，判太紧会把正常采样当卡死反复重拉。
+# 与桥的处理同构（定点杀 + 当场拉），不把恢复留给下一轮。没有心跳文件时不判杀（首次安装）。
+$samplers = @(
+    @{ name = 'wxmon'; script = (Join-Path $appDir 'wxmon.ps1'); pidF = (Join-Path $appDir 'wxmon.pid'); hbF = (Join-Path $appDir 'wxmon.hb'); maxAge = 900 },
+    @{ name = 'hwmon'; script = (Join-Path $appDir 'hwmon.ps1'); pidF = (Join-Path $appDir 'hwmon.pid'); hbF = (Join-Path $appDir 'hwmon.hb'); maxAge = 180 }
+)
+foreach ($sp in $samplers) {
+    if (-not (Test-Path $sp.script)) { continue }
+    $spPid = ReadPid $sp.pidF
+    $spAge = -1
+    if (Test-Path $sp.hbF) { $spAge = [int]((Get-Date) - (Get-Item $sp.hbF).LastWriteTime).TotalSeconds }
+    $spArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', ('"' + $sp.script + '"'))
+    if (-not (ProcAlive $spPid)) {
+        StartHidden 'powershell.exe' $spArgs
+        Log ('ensure: ' + $sp.name + ' missing (pid=' + $spPid + '), started')
+    } elseif ($spAge -gt $sp.maxAge) {
+        # 心跳老了先复核再杀：机器刚从睡眠恢复时心跳本来就是旧的（写不出来），而 wxmon 一轮
+        # 300s —— 只看一次 mtime 会在唤醒后的窗口里误杀一个正在跑的采样进程（2026-11-25 的
+        # 「睡眠冻结计时」就是这么来的）。2 秒内 mtime 前进了 = 它还在转，记一行就放走。
+        $recheck = -1
+        for ($i = 0; $i -lt 3; $i++) {
+            Start-Sleep -Milliseconds 700
+            if (-not (Test-Path $sp.hbF)) { break }
+            $recheck = [int]((Get-Date) - (Get-Item $sp.hbF).LastWriteTime).TotalSeconds
+            if ($recheck -lt $spAge) { break }
+        }
+        if ($recheck -ge 0 -and $recheck -lt $spAge) {
+            Log ('ensure: ' + $sp.name + ' heartbeat refreshed (' + $spAge + 's -> ' + $recheck + 's), left alone')
+        } else {
+            & taskkill.exe /PID $spPid /T /F 2>&1 | Out-Null
+            Start-Sleep -Milliseconds 300
+            StartHidden 'powershell.exe' $spArgs
+            Log ('ensure: ' + $sp.name + ' hung (no heartbeat ' + $spAge + 's), killed pid=' + $spPid + ', restarted')
+        }
+    }
+}
+
 # 4) 启动队列：抽屉点图标时代理不在 → 它写 launch-queue.txt 而不是让 AHK 自己 Run
 #    （AHK 祖先会让鹰角启动器报 Load launcher failed）。看门狗通常 1 秒内就处理了；
 #    这里处理"看门狗也死了"的情形，阈值放宽到 3 分钟，超过就丢弃并记日志。
@@ -304,3 +375,71 @@ if (Test-Path $queueFile) {
         catch { Log ('ensure: queued launch FAILED ' + $p + ' err=' + $_.Exception.Message) }
     }
 }
+
+
+# 4b) 快捷启动栏的「添加」宿主（dock-add-host.ps1）—— 2026-11-27 新增
+# 为什么：它由 start-all.vbs 在登录链末段拉起，此后没有任何人看护（2026-11-26 挂账）。
+# 挂掉的表现非常安静：抽屉顶栏点「＋」→ 代理只写 dock-add.trigger → 没有人消费 →
+# 用户看到的就是「点了没反应」，而且那条 trigger 会一直留着，下次登录宿主一启动就
+# 自己弹出「选择程序」框（看着像见鬼）。它挂了也不影响别的功能，所以优先级低。
+# 判活只看它自己持有的互斥体 Global\DesktopPage_dockpick（与桥、看门狗同一套姿势，
+# 不按命令行扫进程 —— 探针命令会误匹配）。重复拉起无害：拿不到互斥体时它 WaitOne(0)
+# 直接 exit 0，所以这里宁可多拉一次。
+$dockHostScript = Join-Path $appDir 'dock-add-host.ps1'
+if (Test-Path $dockHostScript) {
+    if (-not (Test-Mutex 'Global\DesktopPage_dockpick')) {
+        StartHidden 'powershell.exe' @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', ('"' + $dockHostScript + '"'))
+        Log 'ensure: dock-add-host missing (mutex down), started'
+    }
+}
+# >>> SessionGuard patch B >>>
+# 游戏守卫自愈：进程不在、或心跳超过 60s（睡眠/卡死），就杀掉重拉。
+# 守卫自己有单实例互斥体（Local\SessionGuard.SingleInstance），重复启动只留一个，所以这里
+# 宁可多拉一次也不放过假死。心跳由守卫每 5s 写一次；进程名固定 SessionGuard。
+$guardExe = Join-Path $env:LOCALAPPDATA 'SessionGuard\SessionGuard.exe'
+if (Test-Path -LiteralPath $guardExe) {
+    $guardDir = Split-Path -Parent $guardExe
+    $guardBeatF = Join-Path $guardDir 'guard-heartbeat.txt'
+    $guardAge = -1
+    try {
+        if (Test-Path -LiteralPath $guardBeatF) {
+            $guardAge = [int]((Get-Date) - (Get-Item -LiteralPath $guardBeatF).LastWriteTime).TotalSeconds
+        }
+    } catch { $guardAge = -1 }
+    $guardProcs = @(Get-Process -Name 'SessionGuard' -ErrorAction SilentlyContinue)
+    $restart = $false
+    $why = ''
+    if ($guardProcs.Count -eq 0) { $restart = $true; $why = 'process missing' }
+    elseif ($guardAge -gt 60) {
+        foreach ($gp in $guardProcs) {
+            try {
+                if ($gp.Path -ieq $guardExe) { Stop-Process -Id $gp.Id -Force -ErrorAction SilentlyContinue }
+            } catch { }
+        }
+        Start-Sleep -Milliseconds 400
+        $restart = $true
+        $why = 'heartbeat stale ' + $guardAge + 's'
+    }
+    if ($restart) {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $guardExe
+        $psi.WorkingDirectory = $guardDir
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $up = $false
+        try {
+            [void][System.Diagnostics.Process]::Start($psi)
+            $t0 = [Environment]::TickCount
+            while ((([Environment]::TickCount - $t0) -lt 8000)) {
+                Start-Sleep -Milliseconds 300
+                if (Test-Path -LiteralPath $guardBeatF) {
+                    $a2 = ((Get-Date) - (Get-Item -LiteralPath $guardBeatF).LastWriteTime).TotalSeconds
+                    if ($a2 -lt 10) { $up = $true; break }
+                }
+            }
+        } catch { }
+        if ($up) { Log ('ensure: SessionGuard restarted (' + $why + '), heartbeat ok') }
+        else { Log ('ensure: SessionGuard start FAILED (' + $why + '), no fresh heartbeat in 8s') }
+    }
+}
+# <<< SessionGuard patch B <<<

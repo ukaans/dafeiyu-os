@@ -13,7 +13,14 @@ function Res-ReadLog([string]$path, [int]$maxLines = 300) {
         # start-all.log 是 UTF-16（vbs 写的），其余是 UTF-8：按 BOM 判
         $b = Read-FirstBytes $path 2
         $enc = if ($b.Length -ge 2 -and $b[0] -eq 0xFF -and $b[1] -eq 0xFE) { [System.Text.Encoding]::Unicode } else { [System.Text.Encoding]::UTF8 }
-        $fs = [System.IO.File]::Open($path, 'Open', 'Read', 'ReadWrite')
+        # 重试：AHK 每次 FileAppend 都会短暂独占这些日志（share 权限给得很小），
+        # 读的时候正撞上就是「正由另一进程使用」。撞上要重读，不能当成判据失败（2026-11-25）。
+        $fs = $null
+        for ($try = 0; $try -lt 8; $try++) {
+            try { $fs = [System.IO.File]::Open($path, 'Open', 'Read', 'ReadWrite'); break }
+            catch { Start-Sleep -Milliseconds 80 }
+        }
+        if (-not $fs) { return @() }
         try {
             $sr = New-Object System.IO.StreamReader($fs, $enc)
             $all = $sr.ReadToEnd(); $sr.Dispose()
@@ -27,6 +34,20 @@ function Res-ReadLog([string]$path, [int]$maxLines = 300) {
 function Res-Size([string]$path) {
     if (-not (Test-Path -LiteralPath $path)) { return -1 }
     return (Get-Item -LiteralPath $path).Length
+}
+
+# 采样进程（hwmon / wxmon）的进程年龄：<pid>.pid 里的 pid 还活着就返回秒数，否则 -1。
+# 用途：分辨「数据过期是因为进程刚起、还没走完一轮」和「进程一直在、就是不动了」。
+function Res-SamplerAge([string]$inst, [string]$name) {
+    try {
+        $pf = Join-Path $inst ($name + '.pid')
+        if (-not (Test-Path -LiteralPath $pf)) { return -1 }
+        $v = ([System.IO.File]::ReadAllText($pf)).Trim()
+        if ($v -notmatch '^\d+') { return -1 }
+        $pr = Get-Process -Id ([int](($v -split '\|')[0])) -ErrorAction SilentlyContinue
+        if (-not $pr) { return -1 }
+        return [int]((Get-Date) - $pr.StartTime).TotalSeconds
+    } catch { return -1 }
 }
 
 function Res-KB([long]$b) { return ([math]::Round($b / 1KB, 1).ToString() + 'KB') }
@@ -74,6 +95,8 @@ Test-Case RES-002 '健壮' '有上限的日志未超限' medium {
             @{ File = 'dsh-agent.log'; Limit = 262144 }
             @{ File = 'agent-watch.log'; Limit = 262144 }
             @{ File = 'ensure-all.log'; Limit = 262144 }
+            @{ File = 'dock-add-host.log'; Limit = 262144 }
+            @{ File = 'hwmon.log'; Limit = 262144 }
             @{ File = 'audit.log'; Limit = 2097152 }
         )) {
         $sz = Res-Size (Join-Path $inst $c.File)
@@ -138,8 +161,43 @@ Test-Case RES-005 '健壮' '数据落盘使用原子替换' medium {
         elseif ($agent -notmatch ('Move-Item[^\r\n]*' + $pair.Dst + '[^\r\n]*-Force')) { $bad += ('dsh-agent.ps1 写 ' + $pair.Name + ' 没做原子覆盖') }
     }
 
+        # 2026-11-28 补：dock-add-host.ps1（快捷启动栏的「添加」宿主）也是 dock.txt 的写者。
+    # 它原来是 WriteAllLines 直写 —— 先把文件截成 0 字节再补齐，而 dock.txt 被代理的 Get-Dock
+    # （每次 /dock.js 都读，壁纸左侧 6 格）与 /launchpath.gif 的白名单共读，撞上就是「快捷启动少几项」；
+    # dock-add.state 同理，代理每轮 /dock.js 都读它判「选择框还开着」，读到空就把 busy 判成 0。
+    # （AHK 里那句「dock.txt 只有代理 Save-Dock 一个写者」在 2026-11-28 之前是错的，注释已订正。）
+    $dh = Read-Raw (Join-Path $root 'drawer\dock-add-host.ps1')
+    if ($dh -notmatch 'function Write-Atomic') { $bad += 'dock-add-host.ps1 没有 Write-Atomic（tmp + 原子覆盖）' }
+    elseif ($dh -notmatch 'Move-Item[^\r\n]*-Destination\s+\$path[^\r\n]*-Force') { $bad += 'dock-add-host.ps1 的 Write-Atomic 没做原子覆盖（Move-Item -Force）' }
+    if ($dh -match 'WriteAllLines\(\s*\$dock') { $bad += 'dock-add-host.ps1 还在直写 dock.txt（WriteAllLines）' }
+    if ($dh -match 'WriteAllText\(\s*\$state') { $bad += 'dock-add-host.ps1 还在直写 dock-add.state（WriteAllText）' }
+
+    # 活体（函数级）：把 Write-Atomic 取出来在临时目录真跑一次。
+    # 静态判据只看「是不是按格式写的」，行为要真验 —— 这也是本轮改动的运行时证据：
+    # 真实写入路径要先弹「选择程序」框，夜间不可能走（会惊扰用户），只能函数级验。
+    $mFn = [regex]::Match($dh, '(?s)function Write-Atomic.*?\r?\n\}')
+    if (-not $mFn.Success) { $bad += 'dock-add-host.ps1 里取不出 Write-Atomic 函数体（行为段无法验证）' }
+    else {
+        $tmpA = Join-Path $env:TEMP ('dsh_atomic_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        [void](New-Item -ItemType Directory -Path $tmpA -Force)
+        try {
+            . ([scriptblock]::Create($mFn.Value))
+            $fpA = Join-Path $tmpA 'dock.txt'
+            [System.IO.File]::WriteAllText($fpA, "old|old|old.png`r`n", (New-Object System.Text.UTF8Encoding($false)))
+            Write-Atomic $fpA "a|A|a.png`r`nb|B|b.png`r`n"
+            $gotA = [System.IO.File]::ReadAllText($fpA, [System.Text.Encoding]::UTF8)
+            if ($gotA -ne "a|A|a.png`r`nb|B|b.png`r`n") { $bad += ('Write-Atomic 没把内容换掉（读到 ' + $gotA.Trim() + '）') }
+            if (Test-Path -LiteralPath ($fpA + '.tmp')) { $bad += 'Write-Atomic 留下了 .tmp（说明是复制而不是改名覆盖）' }
+            # 目标文件不存在时也要建得出来：第一次加项时 dock.txt 可能还没有
+            $fpB = Join-Path $tmpA 'dock2.txt'
+            Write-Atomic $fpB "x|X|x.png`r`n"
+            if (-not (Test-Path -LiteralPath $fpB)) { $bad += 'Write-Atomic 建不出新文件（dock.txt 不存在时第一次加项会丢）' }
+            elseif (([System.IO.File]::ReadAllText($fpB, [System.Text.Encoding]::UTF8)) -ne "x|X|x.png`r`n") { $bad += 'Write-Atomic 建新文件时内容不对' }
+        } catch { $bad += ('Write-Atomic 活体跑挂了：' + $_.Exception.Message) }
+        finally { try { [System.IO.Directory]::Delete($tmpA, $true) } catch { } }
+    }
     if ($bad.Count -gt 0) { throw ($bad -join '；') }
-    'hw-data / wx-data / layout / todo / todo-data / dock 六处都是 tmp + 原子覆盖'
+    'hw-data / wx-data / layout / todo / todo-data / dock 六处 + dock-add-host 两处（dock.txt / dock-add.state）都是 tmp + 原子覆盖'
 } -Hint '不要用「先删再写」：进程被杀就丢布局；tmp 要同盘同目录（跨盘 Move 会退化成复制+删除）'
 
 Test-Case RES-006 '健壮' 'panel-rect 内容合法' low {
@@ -288,21 +346,46 @@ Test-Case RES-008 '健壮' '启动链没有失败记录' high {
 Test-Case RES-009 '健壮' '采样进程在持续写数据' medium {
     $wall = Get-DshWall
     if (-not $wall -or -not (Test-Path -LiteralPath $wall)) { return @{ Status = 'skip'; Detail = '没解析到壁纸目录' } }
+    # 「过期」有两种，2026-11-25 之前只认第一种：
+    #   ①采样进程真的不动了（11-24 那次：进程在、12 小时没写盘）→ 必须红；
+    #   ②机器刚睡醒 / 刚开机 —— 常驻脚本的 Start-Sleep 计时跟进程一起被冻结（实测 12:31:49
+    #     唤醒时 wx-data.js 还是 00:21 的，12:34 才由 wxmon 自己补上；那轮首跑就报了 43853s）。
+    # ②照旧判红，等于每天早上醒来第一条就是假红（红一多就没人看）。所以过期时再取两个证据：
+    # 机器真醒着多久（Get-DshAwake）、采样进程活了多久。过期窗口里只要有一段「机器不在」
+    # 或「进程不在」，说明这段空窗不是采样逻辑的错 → 降级 warn 并写清；机器全程醒着、
+    # 进程也一直在，仍然 fail。
+    $inst = Get-DshInstall
+    $awake = Get-DshAwake
+    $awakeSec = if ($awake) { [int]$awake.Seconds } else { -1 }
+    # 宽限只给「一个看护周期」（900s = ensure-all 判 wxmon 假死的阈值），不按年龄放开：
+    # 否则机器每醒一次就把过期全部解释掉，真卡死也能躲过去。
+    $grace = 900
     $bad = @()
+    $soft = @()
     $rows = @()
     foreach ($c in @(
-            @{ File = 'hw-data.js'; MaxAgeSec = 15 }
-            @{ File = 'wx-data.js'; MaxAgeSec = 330 }
+            @{ File = 'hw-data.js'; MaxAgeSec = 15; Pid = 'hwmon' }
+            @{ File = 'wx-data.js'; MaxAgeSec = 330; Pid = 'wxmon' }
         )) {
         $p = Join-Path $wall $c.File
         if (-not (Test-Path -LiteralPath $p)) { $bad += ($c.File + ' 不存在'); continue }
-        $age = ((Get-Date) - (Get-Item -LiteralPath $p).LastWriteTime).TotalSeconds
-        $rows += ($c.File + ' ' + [int]$age + 's')
-        if ($age -gt $c.MaxAgeSec) { $bad += ($c.File + ' 已 ' + [int]$age + 's 没更新（阈值 ' + $c.MaxAgeSec + 's）') }
+        $age = [int]((Get-Date) - (Get-Item -LiteralPath $p).LastWriteTime).TotalSeconds
+        $rows += ($c.File + ' ' + $age + 's')
+        if ($age -le $c.MaxAgeSec) { continue }
+        $msg = $c.File + ' 已 ' + $age + 's 没更新（阈值 ' + $c.MaxAgeSec + 's）'
+        $pAge = Res-SamplerAge $inst $c.Pid
+        if ($awakeSec -ge 0 -and $awakeSec -lt $grace) {
+            $soft += ($msg + '；机器 ' + $awakeSec + 's 前才恢复通电（睡眠期间计时被冻结，不足一个判据周期）')
+        } elseif ($pAge -ge 0 -and $pAge -lt ($c.MaxAgeSec + 300)) {
+            $soft += ($msg + '；采样进程 ' + $pAge + 's 前才启动，第一轮还没落盘')
+        } else {
+            $bad += $msg
+        }
     }
     if ($bad.Count -gt 0) { throw ($bad -join '、' + ' —— 面板会一直是 --') }
+    if ($soft.Count -gt 0) { return @{ Status = 'warn'; Detail = (($soft -join '；') + '（' + ($rows -join '，') + '）') } }
     ($rows -join '，')
-} -Hint 'hwmon 2s 一轮、wxmon 300s 一轮；没更新先看对应 pid 与 Resolve-WallpaperDir() 解析到的目录'
+} -Hint 'hwmon 2s 一轮、wxmon 300s 一轮；wxmon 卡死由 ensure-all 的采样段（h* 心跳 900s）兜底。红了先看 wxmon.hb / hwmon 的 pid 与 Resolve-WallpaperDir() 解析到的目录，再看机器是不是刚从睡眠恢复'
 
 Test-Case RES-010 '健壮' '滚轮意图队列有上限' medium {
     # scroll.dat 是「抽屉写一行、壁纸每 80ms 取走并清空」的意图队列。
@@ -534,7 +617,6 @@ Test-Case RES-014 '健壮' '文件召唤：删掉才算消费（AHK SummonTick�
         }
     }
     if ($bad.Count -gt 0) { throw ($bad -join '；') }
-    if ($bad.Count -gt 0) { throw ($bad -join '；') }
 
     # 活体：走**文件通道**写一条 diag（和 RUN-011 同一条路）。
     # 不要用 /summon.gif：那条路由只认 d=1|hide，其余一律写 show —— 深夜会把抽屉弹开。
@@ -546,7 +628,15 @@ Test-Case RES-014 '健壮' '文件召唤：删掉才算消费（AHK SummonTick�
     $countDiag = {
         param($p)
         if (-not (Test-Path -LiteralPath $p)) { return 0 }
-        $fs = [System.IO.File]::Open($p, 'Open', 'Read', 'ReadWrite')
+        $fs = $null
+        # AHK 每次 FileAppend 都会独占 wheel.log 一小会儿（shared 权限只给读或干脆不给）。
+        # 2026-11-25 的整轮测试就被撞上过：`RES-014` 报「正由另一进程使用，因此该进程无法访问此文件」
+        # —— 那是「撞上写入」，不是判据失败。读它必须重试（与 DAT-005 快照同一条教训）。
+        for ($try = 0; $try -lt 8; $try++) {
+            try { $fs = [System.IO.File]::Open($p, 'Open', 'Read', 'ReadWrite'); break }
+            catch { Start-Sleep -Milliseconds 80 }
+        }
+        if (-not $fs) { throw ('连续 8 次都读不到（一直被别的进程独占）：' + $p) }
         try { $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::UTF8); $all = $sr.ReadToEnd(); $sr.Dispose() } finally { $fs.Dispose() }
         return @([regex]::Matches($all, 'diag:')).Count
     }
@@ -793,3 +883,595 @@ Test-Case RES-019 '健壮' '代理重启只有一个动手者（看门狗杀+拉
     if ($watch -notmatch 'watch: restart ') { throw '看门狗没有 restart 结论行（失败时无从判断是进程死了还是没起来）' }
     'ensure-all 只补缺失（不 taskkill、不健康交回看门狗）；杀 + 拉起只有 agent-watch 一处'
 } -Hint '同一件事有两个动手者时，先定权威再写判据（2026-11-14 重启风暴的教训）'
+
+Test-Case RES-020 '健壮' '采样进程看护：缺失才补、心跳老了才杀' medium {
+    # 2026-11-24 加的「3b) 采样进程段」此前只有手测证据（把 wxmon.hb 改老 20 分钟再手跑
+    # ensure-all 看日志），没有任何用例咬住 —— 而它正是「进程在、循环不动」这类静默故障的
+    # 唯一自动恢复手段。2026-11-26 起这段从「只管 wxmon」改成表驱动（wxmon + hwmon），
+    # 用例也跟着两个采样进程各验一遍；沙箱里跑三种形态，不碰真实进程。
+    $root = Get-DshRoot
+    $ens = Read-Raw (Join-Path $root 'drawer\ensure-all.ps1')
+    $wx  = Read-Raw (Join-Path $root 'drawer\wxmon.ps1')
+    $hw  = Read-Raw (Join-Path $root 'drawer\hwmon.ps1')
+
+    $s = $ens.IndexOf('# 3b) 采样进程')
+    $e = $ens.IndexOf('# 4) 启动队列')
+    if ($s -lt 0 -or $e -le $s) { throw 'ensure-all 里找不到「3b) 采样进程」段（wxmon 假死后没人管）' }
+    $seg = $ens.Substring($s, $e - $s)
+
+    # 阈值必须与各自周期挂钩：wxmon 300s 一轮 × 3 = 900s；hwmon 2s 一轮，取 180s（90 轮）
+    if ($wx -notmatch '\$Interval\s*=\s*300') { throw 'wxmon.ps1 的默认 Interval 不再是 300s（ensure-all 的 900s 阈值要跟着改）' }
+    if ($seg -notmatch "name = 'wxmon';.*maxAge = 900") { throw '采样段的 wxmon 阈值不是 900s（3 个周期）—— 杀早了会把正常出网的一轮当成卡死' }
+    if ($seg -notmatch "name = 'hwmon';.*maxAge = 180") { throw '采样段没有把 hwmon 纳进来，或它的阈值不是 180s（2s 一轮 × 90 轮）' }
+    if ($seg -notmatch 'wxmon\.hb') { throw '采样段没有看 wxmon.hb 心跳（只判 pid 在不在，看不出「进程在但不动」）' }
+    if ($seg -notmatch 'hwmon\.hb') { throw '采样段没有看 hwmon.hb 心跳（hwmon 死了硬件面板会冻在最后一帧，没人补）' }
+    if ($seg -notmatch 'taskkill\.exe /PID \$spPid') { throw '采样段判卡死后没有定点杀（会一直拉起新实例，互斥体把它们全挡掉）' }
+    if ($seg -notmatch "' missing \(pid='") { throw '采样段没有「pid 不在才补起」的分支' }
+    if ($seg -notmatch "' hung \(no heartbeat '") { throw '采样段卡死时没留痕（事后不知道它被谁杀过）' }
+    if ($seg -notmatch 'heartbeat refreshed') { throw '采样段没有「复核后心跳前进了就放走」的分支（机器刚唤醒时心跳本来就是旧的，照旧杀会误杀正在跑的采样）' }
+
+    # 阈值还有一个副本在 verify.ps1（人手跑自检时要能看见这两个采样进程）。两处必须同源 ——
+    # 同一常量写两处是本仓库的老病（端口写过九处、summon 命令表写过四处）：改了一处忘了另一处，
+    # 自检要么按旧阈值放过真卡死，要么按新阈值把正常的一轮当成卡死。
+    $vrf = Read-Raw (Join-Path $root 'verify.ps1')
+    if ($vrf -notmatch '@\{ Name = ''hwmon''; Limit = 180;') { throw 'verify.ps1 的采样自检里 hwmon 阈值不是 180s（与 ensure-all 的 180s 必须一致）' }
+    if ($vrf -notmatch '@\{ Name = ''wxmon''; Limit = 900;') { throw 'verify.ps1 的采样自检里 wxmon 阈值不是 900s（与 ensure-all 的 900s 必须一致）' }
+    if ($vrf -notmatch [regex]::Escape('$nm + ''.hb''')) { throw 'verify.ps1 的采样自检没看心跳文件（只判 pid 会放过「进程在但不动」）' }
+
+    # 心跳必须是 tmp + 原子覆盖：直接 WriteAllText 会让读到空文件的 ensure-all 判错
+    if ($wx -notmatch "WriteAllText\(\`$hbFile \+ '\.tmp'") { throw 'wxmon 的心跳不是先写 .tmp' }
+    if ($wx -notmatch "Move-Item -LiteralPath \(\`$hbFile \+ '\.tmp'") { throw 'wxmon 的心跳没有原子覆盖（Move-Item -Force）' }
+    if ($hw -notmatch "WriteAllText\(\`$hbFile \+ '\.tmp'") { throw 'hwmon 的心跳不是先写 .tmp' }
+    if ($hw -notmatch "Move-Item -LiteralPath \(\`$hbFile \+ '\.tmp'") { throw 'hwmon 的心跳没有原子覆盖（Move-Item -Force）' }
+
+    # 行为：把采样段取到沙箱，用桩函数跑三种形态。pid 取一个真实探测过不存在的号，
+    # 这样段里的 taskkill.exe /PID 打的是空靶（绝不碰真实进程）。
+    $fakePid = 999999
+    while (Get-Process -Id $fakePid -ErrorAction SilentlyContinue) { $fakePid = $fakePid - 7 }
+    $tmp = Join-Path $env:TEMP ('dsh_wxwd_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    [void](New-Item -ItemType Directory -Path $tmp -Force)
+    try {
+        $out = Join-Path $tmp 'calls.txt'
+        [IO.File]::WriteAllText((Join-Path $tmp 'wxmon.ps1'), '# stub')
+        [IO.File]::WriteAllText((Join-Path $tmp 'hwmon.ps1'), '# stub')
+        $wxHb = Join-Path $tmp 'wxmon.hb'
+        $hwHb = Join-Path $tmp 'hwmon.hb'
+        $wxPf = Join-Path $tmp 'wxmon.pid'
+        $hwPf = Join-Path $tmp 'hwmon.pid'
+        $head = @'
+$appDir = '__SAND__'
+$fakePid = __FAKE__
+$ErrorActionPreference = 'SilentlyContinue'
+function Log([string]$m) { [IO.File]::AppendAllText('__OUT__', 'log:' + $m + "`n") }
+function ReadPid([string]$p) { if (Test-Path -LiteralPath $p) { return $fakePid } return 0 }
+function ProcAlive([int]$q) { return ($q -eq $fakePid) }
+function StartHidden([string]$exe, [string[]]$argv) { [IO.File]::AppendAllText('__OUT__', 'start' + "`n") }
+'@ -replace '__SAND__', $tmp -replace '__OUT__', $out -replace '__FAKE__', "$fakePid"
+        $runner = [scriptblock]::Create($head + "`n" + $seg)
+
+        # 形态一：两个 pid 都不在 → 各恰好补起一次
+        [IO.File]::WriteAllText($out, '')
+        & $runner
+        $c1 = [IO.File]::ReadAllText($out)
+        if (([regex]::Matches($c1, '(?m)^start$')).Count -ne 2) { throw ('采样进程都缺失时没有各补起一次：' + $c1) }
+        if ($c1 -notmatch 'wxmon missing' -or $c1 -notmatch 'hwmon missing') { throw ('缺失时没记 missing 日志：' + $c1) }
+
+        # 形态二：两个都在、wxmon 心跳 2000s 前、hwmon 心跳新鲜 → 只杀重拉 wxmon
+        [IO.File]::WriteAllText($wxPf, "$fakePid")
+        [IO.File]::WriteAllText($hwPf, "$fakePid")
+        [IO.File]::WriteAllText($wxHb, 'ts=1')
+        [IO.File]::WriteAllText($hwHb, 'ts=1')
+        (Get-Item -LiteralPath $wxHb).LastWriteTime = (Get-Date).AddSeconds(-2000)
+        (Get-Item -LiteralPath $hwHb).LastWriteTime = (Get-Date).AddSeconds(-2)
+        [IO.File]::WriteAllText($out, '')
+        & $runner
+        $c2 = [IO.File]::ReadAllText($out)
+        if ($c2 -notmatch 'wxmon hung') { throw ('wxmon 心跳老化时没有判卡死：' + $c2) }
+        if ($c2 -match 'hwmon hung') { throw ('hwmon 心跳新鲜时也被判成卡死（会把正在采样的进程杀掉）：' + $c2) }
+        if (([regex]::Matches($c2, '(?m)^start$')).Count -ne 1) { throw ('只有 wxmon 该重拉，实际启动次数不对：' + $c2) }
+
+        # 形态三：两个心跳都新鲜 → 一个动作都不许有
+        (Get-Item -LiteralPath $wxHb).LastWriteTime = (Get-Date).AddSeconds(-5)
+        (Get-Item -LiteralPath $hwHb).LastWriteTime = (Get-Date).AddSeconds(-2)
+        [IO.File]::WriteAllText($out, '')
+        & $runner
+        $c3 = [IO.File]::ReadAllText($out)
+        if ($c3 -match '(?m)^start$') { throw ('心跳新鲜时仍然重拉了采样进程（会把正在采样的进程杀掉）：' + $c3) }
+        if ($c3 -match 'hung') { throw ('心跳新鲜时被判成卡死：' + $c3) }
+    } finally {
+        try { [System.IO.Directory]::Delete($tmp, $true) } catch { }
+    }
+
+    'wxmon 900s / hwmon 180s 心跳老了才杀 + 当场重拉；pid 缺失才补；心跳新鲜时零动作（静态 + 沙箱活体三形态）'
+} -Hint '这段是「进程在但循环不动」唯一的自动恢复手段（2026-11-24 wxmon 12 小时不写盘）；改 ensure-all 时别把它删了，也别把 hwmon 拿掉'
+
+Test-Case RES-021 '健壮' '睡眠恢复后采样不拖延（排程按墙钟，不按 Start-Sleep）' medium {
+    # 2026-11-25 实测：00:21 睡下、12:31:49 唤醒，wxmon 还在把剩下的 300 秒睡完 ——
+    # 天气面板在唤醒后两分半里显示的是昨晚的温度（wx-data.js 直到 12:34 才更新）。
+    # 根因是 Start-Sleep 的计时随系统睡眠一起被冻结，而它醒来后要继续睡完「剩余时间」。
+    # 改法：睡到墙钟上的截止时刻（每 5 秒看一眼 Get-Date），唤醒后最多 5 秒进入下一轮。
+    $root = Get-DshRoot
+    $wx = Read-Raw (Join-Path $root 'drawer\wxmon.ps1')
+
+    if ($wx -match '(?m)^\s*Start-Sleep -Seconds \$Interval\s*$') {
+        throw 'wxmon 主循环还在用 Start-Sleep -Seconds $Interval（睡眠会冻结它的计时，唤醒后仍要睡完剩余时间）'
+    }
+    if ($wx -notmatch '\$deadline\s*=\s*\(Get-Date\)\.AddSeconds\(\$Interval\)') {
+        throw 'wxmon 没有按墙钟算截止时刻（$deadline = (Get-Date).AddSeconds($Interval)）'
+    }
+    if ($wx -notmatch '\$left\s*=\s*\(\$deadline - \(Get-Date\)\)\.TotalSeconds') {
+        throw 'wxmon 的等待循环没有用墙钟判断剩余时间'
+    }
+    # 轮询粒度必须够细：唤醒后要几秒内就重采，而不是再等一整轮
+    if ($wx -notmatch 'Start-Sleep -Seconds 5') { throw 'wxmon 的墙钟轮询粒度不是 5 秒（醒来后可能白等几十秒）' }
+    # 睡过头要留痕：否则「醒来数据是旧的」只能靠猜
+    if ($wx -notmatch 'wake gap') { throw 'wxmon 睡过头没有留痕（wake gap …）' }
+
+    # 对照：hwmon 2s 一轮，睡眠冻结 2 秒可以忽略，不该跟着改（避免为了统一而引入新风险）
+    $hw = Read-Raw (Join-Path $root 'drawer\hwmon.ps1')
+    if ($hw -match '\$deadline\s*=\s*\(Get-Date\)') { throw 'hwmon 也改成了墙钟排程：它 2 秒一轮，睡眠冻结可忽略，不必冒这个险' }
+
+    'wxmon 按墙钟排程（5 秒粒度）+ 睡过头留痕；hwmon 保持 2 秒直睡'
+} -Hint '症状：合盖/睡眠唤醒后天气面板显示昨晚的天气，几分钟后自己变对。这条一旦退回 Start-Sleep，睡醒延迟就回来了'
+
+Test-Case RES-022 '健壮' '代理看护：不健康时既不许杀也不许补起（沙箱活体）' medium {
+    # RES-019 只做静态文本断言（有没有 taskkill、有没有 left to watch 那行）。「文本对、行为错」
+    # 的变异能躲过它：在 elseif (-not (AgentHealthy)) 分支里补一句 StartHidden，文本上仍然干净
+    # （没有 taskkill、left to watch 也还在），行为却变成「每 2 分钟拉起一个新代理」——
+    # 正是 2026-11-14 那场重启风暴的另一半形状。所以这条把代理段取到沙箱里，只看行为。
+    # 与 RES-020（采样段）、STA-022（守卫段）同一套手法：段内 taskkill 用真探测过不存在的 pid 打空靶。
+    $root = Get-DshRoot
+    $ens = Read-Raw (Join-Path $root 'drawer\ensure-all.ps1')
+    $s = $ens.IndexOf('# 3) 代理')
+    $e = $ens.IndexOf('# 3b) 采样进程')
+    if ($s -lt 0 -or $e -le $s) { throw 'ensure-all 里找不到「3) 代理」段（代理只看 pid 在不在，不健康就没人管了）' }
+    $seg = $ens.Substring($s, $e - $s)
+    # 3b 之前的这一段必须真的走到「不健康 → 交回看门狗」分支，否则沙箱里三种形态都验不出意义
+    if ($seg -notmatch 'left to watch') { throw '「3) 代理」段里没有 left to watch 分支（取了错段，或收敛被改回去了）' }
+
+    $fakePid = 999999
+    while (Get-Process -Id $fakePid -ErrorAction SilentlyContinue) { $fakePid = $fakePid - 7 }
+    $tmp = Join-Path $env:TEMP ('dsh_agentwd_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    [void](New-Item -ItemType Directory -Path $tmp -Force)
+    try {
+        $out = Join-Path $tmp 'calls.txt'
+        [IO.File]::WriteAllText((Join-Path $tmp 'dsh-agent.ps1'), '# stub')
+        $pidF = Join-Path $tmp 'dsh-agent.pid'
+        $head = @'
+$appDir = '__SAND__'
+$fakePid = __FAKE__
+$ErrorActionPreference = 'SilentlyContinue'
+$agentPidF   = Join-Path $appDir 'dsh-agent.pid'
+$agentHbF    = Join-Path $appDir 'dsh-agent.hb'
+$agentScript = Join-Path $appDir 'dsh-agent.ps1'
+$AgentPort   = 1
+function Log([string]$m) { [IO.File]::AppendAllText('__OUT__', 'log:' + $m + "`n") }
+function ReadPid([string]$p) { if (Test-Path -LiteralPath $p) { return $fakePid } return 0 }
+function ProcAlive([int]$q) { return ($q -eq $fakePid) }
+function AgentHealthy { return [bool]$global:__dshHealthy }
+function StartHidden([string]$exe, [string[]]$argv) { [IO.File]::AppendAllText('__OUT__', 'start' + "`n") }
+'@ -replace '__SAND__', $tmp -replace '__OUT__', $out -replace '__FAKE__', "$fakePid"
+        $runner = [scriptblock]::Create($head + "`n" + $seg)
+
+        # 形态一：pid 不在 → 恰好补起一次
+        if (Test-Path -LiteralPath $pidF) { [IO.File]::Delete($pidF) }
+        $global:__dshHealthy = $true
+        [IO.File]::WriteAllText($out, '')
+        & $runner
+        $c1 = [IO.File]::ReadAllText($out)
+        if (([regex]::Matches($c1, '(?m)^start$')).Count -ne 1) { throw ('代理缺失时没有恰好补起一次：' + $c1) }
+        if ($c1 -notmatch 'agent missing') { throw ('代理缺失时没记 missing 日志：' + $c1) }
+
+        # 形态二：pid 在、但不健康 → 一行 left to watch，不许拉、不许杀
+        [IO.File]::WriteAllText($pidF, "$fakePid")
+        $global:__dshHealthy = $false
+        [IO.File]::WriteAllText($out, '')
+        & $runner
+        $c2 = [IO.File]::ReadAllText($out)
+        if ($c2 -match '(?m)^start$') { throw ('代理活着但不健康时又拉起了一个（第二个动手者，重启风暴就是这么来的）：' + $c2) }
+        if ($c2 -notmatch 'left to watch') { throw ('代理不健康时没有交回看门狗（变成静默不管）：' + $c2) }
+
+        # 形态三：pid 在、健康 → 一个动作、一行日志都不许有
+        $global:__dshHealthy = $true
+        [IO.File]::WriteAllText($out, '')
+        & $runner
+        $c3 = [IO.File]::ReadAllText($out)
+        if ($c3.Trim() -ne '') { throw ('代理健康时仍然动手了（每 2 分钟一次无谓动作）：' + $c3) }
+    } finally {
+        $global:__dshHealthy = $null
+        try { [System.IO.Directory]::Delete($tmp, $true) } catch { }
+    }
+
+    '代理段只补缺失：pid 不在恰好起一次、不健康只记 left to watch、健康时零动作（沙箱活体三形态）'
+} -Hint '2026-11-15「重启权收敛成一个」的行为级护栏：ensure-all 一旦又开始拉/杀不健康的代理，重启风暴就会复发'
+
+Test-Case RES-023 '健壮' '快捷启动栏宿主有看护：互斥体不在就拉起' low {
+    # 2026-11-26 挂账：ensure-all 管着抽屉 / 代理 / 看门狗 / 桥 / 两个采样 / 游戏守卫，
+    # 唯独 dock-add-host.ps1（快捷启动栏的「添加」宿主）没人管 —— 它只在登录时被拉起一次。
+    # 挂掉以后表现极安静：点「＋」→ 代理写 dock-add.trigger → 无人消费 → 「点了没反应」，
+    # 而且那条 trigger 会一直留着，下次登录宿主一上来就自己弹出选择框。
+    # 判活只看互斥体（不扫命令行：探针命令会误匹配，11-14 桥就是这么误判的），
+    # 所以两边写的互斥体名必须逐字一致 —— 错一个字符就变成「每 2 分钟拉一个、每个都立刻退」。
+    $root = Get-DshRoot
+    $ens = Read-Raw (Join-Path $root 'drawer\ensure-all.ps1')
+    $host_ = Read-Raw (Join-Path $root 'drawer\dock-add-host.ps1')
+
+    $mHost = [regex]::Match($host_, 'New-Object System\.Threading\.Mutex\(\$false,\s*''([^'']+)''\)')
+    if (-not $mHost.Success) { throw 'dock-add-host.ps1 里找不到它申请互斥体那一行（判活依据消失了）' }
+    $mtxHost = $mHost.Groups[1].Value
+
+    $s = $ens.IndexOf('# 4b) 快捷启动栏')
+    $e = $ens.IndexOf('# >>> SessionGuard patch B >>>')
+    if ($s -lt 0 -or $e -le $s) { throw 'ensure-all 里找不到「4b) 快捷启动栏」段（宿主挂了没人补）' }
+    $seg = $ens.Substring($s, $e - $s)
+
+    $mEns = [regex]::Match($seg, "Test-Mutex '([^']+)'")
+    if (-not $mEns.Success) { throw 'ensure-all 的宿主看护段没有用 Test-Mutex 判活（扫命令行会误匹配探针）' }
+    if ($mEns.Groups[1].Value -ne $mtxHost) {
+        throw ('两边的互斥体名不一致（宿主申请 [' + $mtxHost + ']，巡检等 [' + $mEns.Groups[1].Value + ']）—— 会每 2 分钟拉起一个立刻退出的进程')
+    }
+    if ($seg -notmatch 'dock-add-host\.ps1') { throw '看护段没有指向 dock-add-host.ps1' }
+    if ($seg -notmatch "dock-add-host missing") { throw '拉起宿主时没有留痕（事后不知道它被谁拉起来过）' }
+    if ($seg -notmatch 'StartHidden') { throw '看护段没有真正拉起宿主（只记日志不补）' }
+
+    # 宿主挂了原本零痕迹（没有 pid、没有心跳、没有日志），只能翻 ensure-all.log 反推它被补起过。
+    # 2026-11-29 起它自己写 dock-add-host.log —— 下面几条咬住「看得见」这件事本身：
+    # 文件落在安装目录、Add-Type 失败（最常见的「起来就退」）要留痕、超限要改名而不是截空。
+    if ($host_ -notmatch '\$logFile\s*=\s*Join-Path\s+\$root\s+''dock-add-host\.log''') {
+        throw 'dock-add-host.ps1 没有把日志落到安装目录的 dock-add-host.log（挂了就又回到零痕迹）'
+    }
+    if ($host_ -notmatch 'function Log\(') { throw 'dock-add-host.ps1 没有 Log() 函数' }
+    if ($host_ -notmatch 'Add-Type FAILED') { throw 'Add-Type 失败时没留痕 —— 那正是「起来就退」最常见的一种，缺它就只看到 ensure-all 每 2 分钟拉一次' }
+    if ($host_ -notmatch 'host: start pid=') { throw '启动成功没留痕（看不出它到底起来过没有）' }
+    if ($host_ -notmatch '256KB') { throw '宿主日志没有尺寸阈值（常驻进程的日志会无限长大）' }
+    if ($host_ -notmatch 'Move-Item[^\r\n]*\$logFile[^\r\n]*\.1') { throw '宿主日志超限时没有改名成 .1（截空会把唯一的历史抹掉）' }
+
+    # 第三个地方也写着这个互斥体名：verify.ps1（自检里判「宿主在不在」）。三处必须逐字一致 ——
+    # 只改宿主与巡检、漏了自检，自检就永远报「宿主没在跑」（那是 info，不挡退出码，慢慢就没人信了）。
+    $vfy = Read-Raw (Join-Path $root 'verify.ps1')
+    $iV = $vfy.IndexOf('快捷启动栏宿主')
+    if ($iV -lt 0) { throw 'verify.ps1 没有「快捷启动栏宿主」这一段（宿主挂了自检看不见，只能翻 ensure-all.log）' }
+    $mV = [regex]::Match($vfy.Substring($iV), "OpenExisting\('([^']+)'\)")
+    if (-not $mV.Success) { throw 'verify.ps1 判宿主存活没有走互斥体（OpenExisting），扫命令行或看 pid 都会误判' }
+    if ($mV.Groups[1].Value -ne $mtxHost) { throw ('verify.ps1 的互斥体名与宿主不一致（宿主 [' + $mtxHost + ']，自检 [' + $mV.Groups[1].Value + ']）—— 自检会永远说「宿主没在跑」') }
+
+    # 行为：互斥体在 → 一个动作都不许有；不在 → 恰好拉起一次
+    $tmp = Join-Path $env:TEMP ('dsh_dockwd_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    [void](New-Item -ItemType Directory -Path $tmp -Force)
+    try {
+        $out = Join-Path $tmp 'calls.txt'
+        [IO.File]::WriteAllText((Join-Path $tmp 'dock-add-host.ps1'), '# stub')
+        $head = @'
+$appDir = '__SAND__'
+$ErrorActionPreference = 'SilentlyContinue'
+function Log([string]$m) { [IO.File]::AppendAllText('__OUT__', 'log:' + $m + "`n") }
+function Test-Mutex([string]$n) { return [bool]$global:__dshMtx }
+function StartHidden([string]$exe, [string[]]$argv) { [IO.File]::AppendAllText('__OUT__', 'start' + "`n") }
+'@ -replace '__SAND__', $tmp -replace '__OUT__', $out
+        $runner = [scriptblock]::Create($head + "`n" + $seg)
+
+        $global:__dshMtx = $true
+        [IO.File]::WriteAllText($out, '')
+        & $runner
+        $c1 = [IO.File]::ReadAllText($out)
+        if ($c1.Trim() -ne '') { throw ('宿主还在跑时仍然动手了（每 2 分钟拉一个多余进程）：' + $c1) }
+
+        $global:__dshMtx = $false
+        [IO.File]::WriteAllText($out, '')
+        & $runner
+        $c2 = [IO.File]::ReadAllText($out)
+        if (([regex]::Matches($c2, '(?m)^start$')).Count -ne 1) { throw ('宿主不在时没有恰好拉起一次：' + $c2) }
+        if ($c2 -notmatch 'dock-add-host missing') { throw ('宿主不在时没记日志：' + $c2) }
+    } finally {
+        $global:__dshMtx = $null
+        try { [System.IO.Directory]::Delete($tmp, $true) } catch { }
+    }
+
+    ('宿主互斥体 ' + $mtxHost + ' 三处（宿主 / ensure-all / verify.ps1）逐字一致；互斥体在零动作、不在恰好拉起一次（静态 + 沙箱活体）')
+} -Hint '症状：抽屉里点「＋」没反应，而 /adddock.gif 明明回了 GIF。查 ensure-all.log 有没有 dock-add-host missing；改互斥体名要两边一起改'
+
+
+Test-Case RES-024 '健壮' '采样写盘失败要留痕（心跳新鲜 ≠ 数据写进去了）' medium {
+    # 2026-11-30：两个采样脚本的写盘分支原来都是 try { … } catch { }。壁纸目录被换掉 / 权限变了 /
+    # 文件被占住时异常被吞掉，而心跳（hwmon.hb / wxmon.hb）照旧每轮刷新 —— 于是 ensure-all 判
+    # 「它在转」、verify 判「心跳新鲜」、RUN-014/15 也全绿，面板却冻在最后一帧；只有 RES-009 会报，
+    # 而它还会被「机器刚睡醒」的宽限解释成 warn。这条把「失败要说出来」钉住：
+    #   ①静态：两个脚本必须把写盘失败记进自己的日志；Move-Item 必须带 -ErrorAction Stop
+    #     （本仓库常驻脚本的 $ErrorActionPreference 都是 SilentlyContinue，不加它函数会把失败
+    #     当成成功，正是这次要修的病）；
+    #   ②静态：verify.ps1 在心跳之外必须再看一眼壁纸目录里那份数据文件的 mtime；
+    #   ③活体：把 hwmon.ps1 拷进沙箱（互斥体改名 + LOCALAPPDATA 改指沙箱 + 目录复核间隔 1 秒），
+    #     先用一个同名目录挡住 hw-data.tmp → 必须写失败、留痕、心跳照旧；再把障碍移开 →
+    #     必须自己恢复；最后把沙箱壁纸目录「搬走」→ 必须自己跟到新目录（dir: 行）。
+    #     全程不碰真实采样进程（真 hwmon 持有的是另一个互斥体）。
+    $root = Get-DshRoot
+    $hw = Read-Raw (Join-Path $root 'drawer\hwmon.ps1')
+    $wx = Read-Raw (Join-Path $root 'drawer\wxmon.ps1')
+    $vfy = Read-Raw (Join-Path $root 'verify.ps1')
+
+    if ($hw -notmatch "'DesktopPage\\hwmon\.log'") { throw 'hwmon.ps1 没把日志落到 hwmon.log（写盘失败仍然零痕迹）' }
+    if ($hw -notmatch 'write failed') { throw 'hwmon.ps1 写盘失败时没留痕（面板冻住时看不出是「没写进去」）' }
+    if ($hw -notmatch '\$lastFailLog') { throw 'hwmon.ps1 写盘失败的日志没有限流（2 秒一轮会把日志刷爆）' }
+    if ($hw -notmatch 'write ok \(recovered') { throw 'hwmon.ps1 写盘恢复后没有留痕（看不出它是从什么时候好起来的）' }
+    if ($hw -notmatch 'Move-Item[^\r\n]*\$outFile[^\r\n]*-Force[^\r\n]*-ErrorAction Stop') {
+        throw 'hwmon.ps1 的 Move-Item 没有 -ErrorAction Stop（$ErrorActionPreference=SilentlyContinue 下失败会被当成成功）'
+    }
+    if ($hw -notmatch "\$resolveEvery = 600") { throw 'hwmon.ps1 没有壁纸目录复核间隔（Lively 换了一份副本后它永远不知道）' }
+    if ($hw -notmatch "Write-HwLog \('dir: '") { throw 'hwmon.ps1 换壁纸目录时没留痕（静默搬走没人看得出来）' }
+    if ($hw -notmatch "'start pid='") { throw 'hwmon.ps1 启动时没留痕（「它到底在往哪个壁纸目录写」只能靠猜）' }
+
+    if ($wx -notmatch 'write failed') { throw 'wxmon.ps1 写盘失败时没留痕（wx-data.js 冻住而日志干净）' }
+    if ($wx -notmatch 'write ok \(recovered') { throw 'wxmon.ps1 写盘恢复后没有留痕' }
+    if ($wx -notmatch 'Move-Item[^\r\n]*\$outFile[^\r\n]*-Force[^\r\n]*-ErrorAction Stop') {
+        throw 'wxmon.ps1 的 Move-Item 没有 -ErrorAction Stop（失败会被静默吞掉）'
+    }
+    if ($wx -notmatch "Write-WxLog \('dir: '") { throw 'wxmon.ps1 换壁纸目录时没留痕' }
+    if ($wx -notmatch "'start pid='") { throw 'wxmon.ps1 启动时没留痕（看不出它在写哪个壁纸目录）' }
+
+    if ($vfy -notmatch 'hw-data\.js') { throw 'verify.ps1 的采样段没看 hw-data.js（心跳新鲜但数据没落盘就报不出来）' }
+    if ($vfy -notmatch 'wx-data\.js') { throw 'verify.ps1 的采样段没看 wx-data.js' }
+    if ($vfy -notmatch '心跳却还在刷') { throw 'verify.ps1 没把「心跳在刷但数据没更新」说成写盘失败（人看了不知道往哪查）' }
+
+    # ---- 活体：沙箱里跑一遍「失败 → 留痕 → 恢复 → 跟随新目录」
+    $tmp = Join-Path $env:TEMP ('dsh_hwwrite_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    $wallA = Join-Path $tmp 'wallA'
+    $appDir = Join-Path $tmp 'DesktopPage'
+    [void](New-Item -ItemType Directory -Path $wallA -Force)
+    [void](New-Item -ItemType Directory -Path $appDir -Force)
+    $oldWall = $env:DSH_WALLPAPER
+    $p = $null
+    try {
+        # 沙箱壁纸目录只需要 index.html（Resolve-WallpaperDir 的第一档判据）
+        [IO.File]::WriteAllText((Join-Path $wallA 'index.html'), '<html></html>')
+        # 障碍：hw-data.tmp 做成目录 → WriteAllText 必抛。不依赖 ACL，也不用改权限。
+        [void](New-Item -ItemType Directory -Path (Join-Path $wallA 'hw-data.tmp') -Force)
+
+        # 沙箱副本：互斥体改名（真 hwmon 在跑时它才拿得到）、LOCALAPPDATA 指向沙箱（pid/hb/log
+        # 全落沙箱）、目录复核间隔 1 秒（否则要等 10 分钟才看得到跟随行为）
+        $sand = $hw.Replace('Global\DesktopPage_hwmon', 'Global\DesktopPage_hwmon_SANDBOX')
+        $sand = $sand.Replace('$env:LOCALAPPDATA', ("'" + $tmp + "'"))
+        $sand = $sand.Replace('$resolveEvery = 600', '$resolveEvery = 1')
+        $sandFile = Join-Path $tmp 'hwmon_sandbox.ps1'
+        [IO.File]::WriteAllText($sandFile, $sand, (New-Object System.Text.UTF8Encoding($true)))
+
+        $logF = Join-Path $appDir 'hwmon.log'
+        $hbF = Join-Path $appDir 'hwmon.hb'
+        $env:DSH_WALLPAPER = $wallA
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = 'powershell.exe'
+        $psi.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + $sandFile + '"'
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $p = [System.Diagnostics.Process]::Start($psi)
+
+        # 形态一：写不进去 → 必须留痕，而且心跳还在刷（这正是「看不见」的那种组合）
+        $deadline = (Get-Date).AddSeconds(30)
+        $seen = $false
+        while ((Get-Date) -lt $deadline) {
+            if ((Test-Path -LiteralPath $logF) -and ([IO.File]::ReadAllText($logF) -match 'write failed')) { $seen = $true; break }
+            Start-Sleep -Milliseconds 300
+        }
+        if (-not $seen) { throw '沙箱里写盘失败后 hwmon.log 没有任何记录（真机上就是「面板冻住、日志干净」）' }
+        # 心跳在失败日志之后几毫秒才落盘（同一轮的先后顺序就是这样），
+        # 原来这里紧跟一句 Test-Path，撞上竞态就假红一次（2026-12-01 全量复跑踩到）。给 3 秒窗口。
+        $hbDeadline = (Get-Date).AddSeconds(3)
+        while (-not (Test-Path -LiteralPath $hbF) -and (Get-Date) -lt $hbDeadline) { Start-Sleep -Milliseconds 100 }
+        if (-not (Test-Path -LiteralPath $hbF)) { throw '写盘失败时心跳也没写 —— 那就分不清「没写进去」与「进程不动」了' }
+        $dataA = Join-Path $wallA 'hw-data.js'
+        if (Test-Path -LiteralPath $dataA) { throw '障碍还在却写成功了（沙箱不成立，判据会变成假绿）' }
+
+        # 形态二：障碍移开 → 自己恢复并落盘，日志要有 recovered 行
+        [System.IO.Directory]::Delete((Join-Path $wallA 'hw-data.tmp'))
+        $deadline = (Get-Date).AddSeconds(25)
+        $rec = $false
+        while ((Get-Date) -lt $deadline) {
+            if (([IO.File]::ReadAllText($logF) -match 'write ok \(recovered') -and (Test-Path -LiteralPath $dataA)) { $rec = $true; break }
+            Start-Sleep -Milliseconds 300
+        }
+        if (-not $rec) { throw '障碍移开后没有恢复（既不落盘也没有 write ok (recovered) 行）' }
+
+        # 形态三：沙箱壁纸目录「搬走」→ 必须自己跟到含 dsh.js 的新目录并留 dir: 行
+        $lib = Join-Path $tmp 'Lively Wallpaper\Library\wallpapers\wallB'
+        [void](New-Item -ItemType Directory -Path $lib -Force)
+        [IO.File]::WriteAllText((Join-Path $lib 'dsh.js'), '// sandbox')
+        [System.IO.File]::Delete((Join-Path $wallA 'index.html'))
+        $deadline = (Get-Date).AddSeconds(25)
+        $moved = $false
+        while ((Get-Date) -lt $deadline) {
+            if (([IO.File]::ReadAllText($logF) -match 'dir: ') -and (Test-Path -LiteralPath (Join-Path $lib 'hw-data.js'))) { $moved = $true; break }
+            Start-Sleep -Milliseconds 300
+        }
+        if (-not $moved) { throw '壁纸目录换了之后没有跟过去（会一直往没人读的旧目录写，面板永久冻住）' }
+    } finally {
+        if ($oldWall) { $env:DSH_WALLPAPER = $oldWall } else { [System.Environment]::SetEnvironmentVariable('DSH_WALLPAPER', $null, 'Process') }
+        if ($p -and -not $p.HasExited) { try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch { } }
+        try { [System.IO.Directory]::Delete($tmp, $true) } catch { }
+    }
+
+    '两个采样都留痕（write failed / recovered / dir:），Move-Item 带 -ErrorAction Stop；verify 看数据文件 mtime；沙箱活体三形态（失败留痕 / 恢复 / 跟随新目录）'
+} -Hint '症状：硬件或天气面板冻在最后一帧，而 hwmon.hb / wxmon.hb 是新鲜的（ensure-all 与 verify 都说它在转）。先看 hwmon.log / wxmon.log 的 write failed 与 dir: 行'
+
+
+Test-Case RES-025 '健壮' '天气取数失败要留痕（源挂了不许只剩一个不动的 upd）' medium {
+    # 失败分支的姿势本身是对的（沿用上次正文 + 只刷 ts，壁纸不会卡在旧值上），
+    # 但它是静默的：天气源连续挂三个小时，wxmon.log 一行不写，而 wx-data.js 的 mtime
+    # 每 5 分钟照旧前进 —— RES-009 与 verify.ps1 都判健康，屏幕上只有一个不再变化的 upd。
+    # 这与 11-24「进程活着但不动」、11-30「心跳新鲜但写盘失败」是同一族洞：安静地降级。
+    $t = Read-Raw (Join-Path (Get-DshRoot) 'drawer\wxmon.ps1')
+
+    # 1) 静态：失败要记、恢复要记、要有计数器 + 限流（300s 一轮，不能刷屏）
+    if ($t -notmatch 'weather: fetch failed') { throw '取数失败不留痕（源挂了 wxmon.log 一行都没有）' }
+    if ($t -notmatch 'weather: recovered after') { throw '恢复时不记（看不出「刚才那段时间是不准的」）' }
+    if ($t -notmatch '\$weatherFailN\+\+') { throw '没有失败计数器（限流与恢复都无从谈起）' }
+    if ($t -notmatch 'TotalMinutes\s+-ge\s+\d+') { throw '失败日志没有限流（300s 一轮会刷满日志）' }
+    # catch 分支必须真的写日志（只在注释里写不算）
+    $ci = $t.IndexOf('weather: fetch failed')
+    if ($ci -lt 0) { throw '找不到取数失败的日志行' }
+    $cs = $t.LastIndexOf('} catch {', $ci)
+    if ($cs -lt 0) { throw '取数失败的日志不在 catch 分支里' }
+    $chunk = $t.Substring($cs, [Math]::Min(1500, $t.Length - $cs))
+    if ($chunk -notmatch 'weatherFailN\+\+') { throw '取数失败分支里没有计数器自增' }
+    if ($chunk -notmatch 'Write-WxLog') { throw '取数失败分支里没有 Write-WxLog（还是静默的）' }
+
+    # 2) 活体（沙箱）：脚本拷到临时目录、互斥体换名、所有外网主机换成必然连不上的地址，
+    #    种一份 wx-data.js 看「沿用上次正文 + 刷新 ts」还在不在。
+    #    不碰真实 wx-data.js、不抢真实互斥体、不影响正在跑的 wxmon。
+    $tmp = Join-Path $env:TEMP ('dsh_wxfail_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    $app = Join-Path $tmp 'DesktopPage'
+    $wall = Join-Path $tmp 'wall'
+    [void](New-Item -ItemType Directory -Path $app -Force)
+    [void](New-Item -ItemType Directory -Path $wall -Force)
+    $child = $null
+    try {
+        [System.IO.File]::WriteAllText((Join-Path $wall 'index.html'), '<html></html>')
+        [System.IO.File]::WriteAllText((Join-Path $wall 'dsh.js'), '//probe')
+        $seedJs = "/* generated by wxmon.ps1 */`nwindow.__WX = { ts: 1, city: '广州', temp: 22.2, feels: 22.2, hum: 60, rain: 0, cond: '晴', dress: '长袖衬衫', tmin: 20, tmax: 25, upd: '00:00' };`n"
+        [System.IO.File]::WriteAllText((Join-Path $wall 'wx-data.js'), $seedJs)
+
+        $code = $t -replace [regex]::Escape('Global\DesktopPage_wxmon'), 'Global\DesktopPage_wxmon_SBX'
+        foreach ($h in @('api.open-meteo.com', 'nominatim.openstreetmap.org', 'api.bigdatacloud.net', 'ipwho.is', 'ipinfo.io', 'ip-api.com')) {
+            $code = $code -replace [regex]::Escape($h), '127.0.0.1:9'
+        }
+        $sbx = Join-Path $tmp 'wxmon.ps1'
+        [System.IO.File]::WriteAllText($sbx, $code, (New-Object System.Text.UTF8Encoding($true)))
+
+        $wrap = Join-Path $tmp 'run.ps1'
+        $wrapCode = '$env:LOCALAPPDATA = ' + "'" + $tmp + "'" + "`r`n" +
+                    '$env:DSH_WALLPAPER = ' + "'" + $wall + "'" + "`r`n" +
+                    '& ' + "'" + $sbx + "'" + ' -Interval 2' + "`r`n"
+        [System.IO.File]::WriteAllText($wrap, $wrapCode, (New-Object System.Text.UTF8Encoding($true)))
+
+        $child = Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden -PassThru `
+            -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $wrap)
+
+        $logPath = Join-Path $app 'wxmon.log'
+        $log = ''
+        # 等第一条失败日志（定位那段在沙箱里也是必然失败，整体几秒到十几秒）
+        for ($i = 0; $i -lt 30; $i++) {
+            Start-Sleep -Seconds 1
+            if (Test-Path -LiteralPath $logPath) {
+                $log = [System.IO.File]::ReadAllText($logPath, [System.Text.Encoding]::UTF8)
+                if ($log -match 'weather: fetch failed') { break }
+            }
+        }
+        if ($log -notmatch 'start pid=') { throw '沙箱 wxmon 没有启动留痕（进程根本没跑起来）' }
+        if ($log -notmatch 'weather: fetch failed') { throw '天气源连不上时一行日志都没有（还是静默降级）' }
+        # 再等 6 秒（3 轮），限流生效的话不该出现第二行
+        Start-Sleep -Seconds 6
+        $log = [System.IO.File]::ReadAllText($logPath, [System.Text.Encoding]::UTF8)
+        $hits = ([regex]::Matches($log, 'weather: fetch failed')).Count
+        if ($hits -gt 1) { throw ('失败日志没限流：几秒内记了 ' + $hits + ' 行（300s 一轮时会把日志刷满）') }
+
+        $after = [System.IO.File]::ReadAllText((Join-Path $wall 'wx-data.js'), [System.Text.Encoding]::UTF8)
+        if ($after -notmatch "city: '广州'") { throw '取数失败时把上次的正文弄丢了（面板会显示空/错城市）' }
+        if ($after -notmatch 'temp: 22.2') { throw '取数失败时把上次的数值弄丢了' }
+        if ($after -notmatch 'ts: (\d+)') { throw '取数失败时没刷新 ts（壁纸不会再拉新文件）' }
+        if ([long]$Matches[1] -le 1) { throw '取数失败时 ts 没前进' }
+    } finally {
+        if ($child) { try { Stop-Process -Id $child.Id -Force -ErrorAction SilentlyContinue } catch { } }
+        try { [System.IO.Directory]::Delete($tmp, $true) } catch { }
+    }
+
+    '失败首条必记 + 限流 30 分钟 + 恢复留痕；沙箱活体：连不上时只记 1 行，上次正文原样保留、ts 照旧前进'
+} -Hint '症状：天气面板的温度一整天不动，但 wx-data.js 的 mtime 是新的、wxmon.hb 也是新鲜的（自检说它健康）。看 wxmon.log 有没有 weather: fetch failed'
+
+Test-Case RES-026 '健壮' '采样进程刚起时不许误报「心跳不存在」' medium {
+    # 2026-12-02 02:12 实测：手动重启 wxmon 后 6 秒跑 verify.ps1，报
+    #   [FAIL] wxmon 不健康（心跳文件不存在）—— 自愈也没成功，面板会冻在最后一帧
+    # 而进程完全正常 —— 它正卡在首次定位上（系统定位 8s + 反查 6s/8s + IP 三家，全失手时
+    # 40 秒以上），这段窗口里一份心跳都还没写。同一个洞还有第二面：ensure-all 的采样段对
+    # 「pid 在、心跳文件不在」是零动作（$spAge=-1，两个分支都不进）—— 真卡死在首次定位里，
+    # 反而永远没人管。修法：pid 落盘那一刻就先写一份心跳，之后每轮照旧刷新。
+    $root = Get-DshRoot
+    $wx = Read-Raw (Join-Path $root 'drawer\wxmon.ps1')
+    $vrf = Read-Raw (Join-Path $root 'verify.ps1')
+
+    # 1) 静态：第一次心跳必须在 Resolve-Loc 之前（写晚了那 10~40 秒照样是空窗），循环里还要继续刷
+    $iFn = $wx.IndexOf('function Write-WxHb')
+    if ($iFn -lt 0) { throw 'wxmon.ps1 里没有 Write-WxHb（心跳还只写在循环里，启动窗口一份都没有）' }
+    $iPid = $wx.IndexOf('[System.IO.File]::WriteAllText($pidFile, "$PID")')
+    if ($iPid -lt 0) { throw '找不到写 wxmon.pid 的那一行（判据要按它定位第一次心跳）' }
+    $iFirst = $wx.IndexOf('Write-WxHb', $iPid)
+    $iRes = $wx.IndexOf('$loc = Resolve-Loc')
+    if ($iFirst -lt 0 -or $iRes -lt 0) { throw '找不到第一次心跳调用，或找不到 Resolve-Loc' }
+    if ($iFirst -lt $iPid) { throw '第一次心跳写在了 pid 落盘之前（判活的一方那时还看不到这个进程）' }
+    if ($iFirst -gt $iRes) { throw '第一次心跳不在「pid 落盘之后、Resolve-Loc 之前」（写晚了：首次定位那 10~40 秒仍是「没心跳」的窗口）' }
+    if (([regex]::Matches($wx, 'Write-WxHb')).Count -lt 3) { throw '心跳只剩一处调用（应当有：定义 + 启动那一刻 + 每轮）' }
+
+    # 2) 静态：verify 要认「刚起」这回事，而且宽限必须有上界
+    if ($vrf -notmatch '还没写第一份心跳') { throw 'verify.ps1 对「pid 在、心跳文件不在」仍然直接判 FAIL（那正是误报现场）' }
+    if ($vrf -notmatch 'StartTime') { throw 'verify.ps1 没看进程启动时间（判不出「刚起」与「真的不动」）' }
+    if ($vrf -notmatch '\$procAge\s+-le\s+300') { throw 'verify.ps1 的「刚起」宽限没有上界（超过 300 秒就该判 FAIL，否则心跳永远没有也能全绿）' }
+    $iInfo = $vrf.IndexOf('还没写第一份心跳')
+    $iBad = $vrf.IndexOf('Bad ($nm + " 不健康')
+    if ($iBad -lt 0) { throw 'verify.ps1 里找不到采样段的 Bad 调用（判据取错了段）' }
+    if ($iInfo -gt $iBad) { throw '「刚起」分支写在判 FAIL 之后（等于没生效）' }
+
+    # 3) 活体 A：把沙箱副本的启动路径「卡住」（Resolve-Loc 换成 sleep），心跳必须在这之前落盘。
+    #    不依赖网络，也不碰真实 wxmon（互斥体加 _HB 后缀）。
+    $tmp = Join-Path $env:TEMP ('dsh_hbearly_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    $app = Join-Path $tmp 'DesktopPage'
+    $wall = Join-Path $tmp 'wall'
+    [void](New-Item -ItemType Directory -Path $app -Force)
+    [void](New-Item -ItemType Directory -Path $wall -Force)
+    $child = $null
+    try {
+        [System.IO.File]::WriteAllText((Join-Path $wall 'index.html'), '<html></html>')
+        [System.IO.File]::WriteAllText((Join-Path $wall 'dsh.js'), '//probe')
+        if (([regex]::Matches($wx, [regex]::Escape('$loc = Resolve-Loc'))).Count -lt 1) { throw '副本里找不到 Resolve-Loc（无法模拟慢启动）' }
+        $code = $wx -replace [regex]::Escape('Global\DesktopPage_wxmon'), 'Global\DesktopPage_wxmon_HB'
+        $code = $code.Replace('$loc = Resolve-Loc', 'Start-Sleep -Seconds 25')
+        $sbx = Join-Path $tmp 'wxmon.ps1'
+        [System.IO.File]::WriteAllText($sbx, $code, (New-Object System.Text.UTF8Encoding($true)))
+        $wrap = Join-Path $tmp 'run.ps1'
+        $wrapCode = '$env:LOCALAPPDATA = ' + "'" + $tmp + "'" + "`r`n" +
+                    '$env:DSH_WALLPAPER = ' + "'" + $wall + "'" + "`r`n" +
+                    '& ' + "'" + $sbx + "'" + ' -Interval 2' + "`r`n"
+        [System.IO.File]::WriteAllText($wrap, $wrapCode, (New-Object System.Text.UTF8Encoding($true)))
+        $child = Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden -PassThru `
+            -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $wrap)
+        $hb = Join-Path $app 'wxmon.hb'
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        while ($sw.Elapsed.TotalSeconds -lt 8) {
+            if (Test-Path -LiteralPath $hb) { break }
+            Start-Sleep -Milliseconds 200
+        }
+        if (-not (Test-Path -LiteralPath $hb)) {
+            throw ('启动路径被卡住时 8 秒内没有心跳（实测 ' + [int]$sw.Elapsed.TotalSeconds + 's）—— 那 10~40 秒窗口里 verify 会报「心跳文件不存在」')
+        }
+    } finally {
+        if ($child) { try { Stop-Process -Id $child.Id -Force -ErrorAction SilentlyContinue } catch { } }
+        try { [System.IO.Directory]::Delete($tmp, $true) } catch { }
+    }
+
+    # 4) 活体 B：真跑一遍 verify.ps1（-InstallDir 指沙箱），伪造「pid 在、心跳文件不在」两形态
+    $tmp2 = Join-Path $env:TEMP ('dsh_vfyhb_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    [void](New-Item -ItemType Directory -Path $tmp2 -Force)
+    $young = $null
+    try {
+        $young = Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden -PassThru `
+            -ArgumentList @('-NoProfile', '-Command', 'Start-Sleep -Seconds 120')
+        Start-Sleep -Milliseconds 500
+        [System.IO.File]::WriteAllText((Join-Path $tmp2 'wxmon.pid'), "$($young.Id)")
+        $o1 = & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'verify.ps1') -InstallDir $tmp2 2>&1 | Out-String
+        $txt1 = (($o1 -split "`r?`n" | Where-Object { $_ -match 'wxmon ' }) -join ' / ')
+        if ($txt1 -notmatch '还没写第一份心跳') { throw ('刚起的采样进程没有被认成「刚起」（应当只记 info）：' + $txt1) }
+        if ($txt1 -match '\[FAIL\]') { throw ('刚起的采样进程被判 FAIL：' + $txt1) }
+
+        # 宽限必须有上界：老进程 + 没有心跳 → 必须仍然 FAIL
+        $boot = -1
+        try { $boot = [int]((Get-Date) - (Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime).TotalSeconds } catch { $boot = -1 }
+        $oldProc = Get-Process | Where-Object { try { ((Get-Date) - $_.StartTime).TotalSeconds -gt 600 } catch { $false } } | Select-Object -First 1
+        if ($boot -gt 1200 -and $oldProc) {
+            [System.IO.File]::WriteAllText((Join-Path $tmp2 'wxmon.pid'), "$($oldProc.Id)")
+            $o2 = & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'verify.ps1') -InstallDir $tmp2 2>&1 | Out-String
+            $txt2 = (($o2 -split "`r?`n" | Where-Object { $_ -match 'wxmon ' }) -join ' / ')
+            if ($txt2 -notmatch '\[FAIL\]') { throw ('老进程丢了心跳却仍不报错（宽限没有上界，心跳永远没有也能全绿）：' + $txt2) }
+        }
+    } finally {
+        if ($young) { try { Stop-Process -Id $young.Id -Force -ErrorAction SilentlyContinue } catch { } }
+        try { [System.IO.Directory]::Delete($tmp2, $true) } catch { }
+    }
+
+    'pid 落盘即写第一份心跳（沙箱里把首次定位卡住 25 秒，8 秒内仍看到心跳）；verify 对「刚起」只记 info、对老进程照旧 FAIL'
+} -Hint '症状：刚重启采样进程那半分钟里跑 verify.ps1，报「wxmon 不健康（心跳文件不存在）—— 自愈也没成功」，而进程其实在正常跑首次定位'

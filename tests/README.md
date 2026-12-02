@@ -74,14 +74,14 @@ powershell -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1 -Intrusive
 
 ## 4. 用例清单
 
-### 10-static · 静态完整性（21 条）
+### 10-static · 静态完整性（22 条）
 | 编号 | 查什么 |
 |---|---|
 | STA-001 | 25 个核心文件在位 |
 | STA-002 | 编码契约：`.ps1` UTF-8 **带 BOM**、`.vbs` UTF-16LE、`.ahk` 无 BOM |
 | STA-003 | 壁纸 13 个 JS 过 `node --check` |
 | STA-004 | 27 个脚本过 `Parser::ParseFile` |
-| STA-005 | **源工程 ↔ `%LOCALAPPDATA%\DesktopPage` 逐字节一致**（不一致=改了半天跑的还是旧代码） |
+| STA-005 | **源工程 ↔ `%LOCALAPPDATA%\DesktopPage` 逐字节一致**（不一致=改了半天跑的不是仓库这份代码）。detail 里必须带**方向**：`源码较新`（→ 拷到运行时后重启）还是`运行时较新`（→ 先 diff，以运行时为准入库）。方向搞反会删掉跑在本机的前沿补丁且不报错（2026-11-17 游戏守卫差点被这样覆盖） |
 | STA-006 | 上游不可改文件（`app.js` / 两个 css / 两个 exe）未被改动 |
 | STA-007 | `app.js` 依赖的 6 个节点 id 仍在 `index.html` 里 |
 | STA-008 | 源码里没有个人绝对路径（`C:\Users\<你>`） |
@@ -98,8 +98,11 @@ powershell -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1 -Intrusive
 | STA-019 | 改布局前先拍快照、抛错自动回滚（`LayoutOp`；快照按名字排序、只留最近 40 份） |
 | STA-020 | 拖文件夹时只藏被拖的那一个，其它合成文件夹保持可见 |
 | STA-021 | 滚轮桥存活走**互斥体**（不再按命令行匹配，探针会误匹配）；启动失败要留 stderr + boot 阶段痕迹；卡死按 pid 文件 + 心跳处理 |
+| STA-022 | **游戏守卫在跑时不补抽屉**：`SessionGuard` 的 `game-guard.on` 新鲜（≤120s）时 `ensure-all` 只记 `skipped`；守卫分支之后必须接回 `elseif (-not (DrawerAlive))`（拉起抽屉的代码不许落在守卫分支里）；守卫自愈要有 `Test-Path` 闸、心跳 >60s 或进程不在才重拉且失败留痕 |
+| STA-023 | **反查城市有第二家兜底（Nominatim 常年超时不再一票否决）**：`Get-CityFromLatLon` 原来只调 `nominatim.openstreetmap.org`，而它在本机**一次都没成功过**（2026-12-01 实测连续 20+ 轮 12 秒打满「操作超时」）——「`GeoCoordinateWatcher` 出坐标 → 反查城市名」这条最准的路等于白拿，每轮退回 IP 定位（11-14 实测 IP=香港 / 系统定位=广州），而日志里 `via windows+nominatim` 是写死的，看不出实际走了哪一家。判据：①顺序 —— `Get-CityFromLatLon` 必须「Nominatim → BigDataCloud」；②两家都带超时，且 Nominatim 超时 ≤8s（它常年不通，12s 是每轮白等）；第二家必须是 BigDataCloud `reverse-geocode-client` 且要中文；③`src` 诚实 —— 函数返回 `@{city;src}`，`Resolve-Loc` 拼 `windows+nominatim` / `windows+bigdatacloud`，剥掉整行注释后全文不许再出现写死的 `'windows+nominatim'`；④函数级活体三形态（桩掉 `Invoke-RestMethod`）：Nominatim 超时 → 换第二家且剥「市」、恰好试两家；两家都不通 → 返回 `$null`（不许拿空串冒充成功）；第一家有结果 → 只打一家（2026-12-01） |
+| STA-024 | **城市名不跟着语言抖（同一地点沿用旧名，真搬城市照旧跟随）**：`Resolve-Loc` 每 15 分钟重解析，系统定位 + 两家反查同时失手的那一轮会退回 `ipinfo.io`（只给英文名），下一轮中文源回来又改回中文 —— 面板上的地名在「北京 / Beijing」之间来回跳（`wxmon.log` 12-01 22:31 / 22:47 各一次），同一地点两套坐标（差 6 km）还会让温度数值跟着抖。判据：①`Merge-StableCity` 必须接在**两处**（启动 + 每 15 分钟重解析，只接一处等于没接）；②启动路径必须先 `Load-Loc` 当名称记忆（`$locPrev` 在 `Resolve-Loc` 之前）；③`Test-SamePlace` 必须同时比较经纬度、阈值落在 0.05~2 度之间（太大 → 换城市也被按住，太小 → 等于没有稳定器）；④函数级活体四形态：同一地点换英文名 → 名字沿用旧的、坐标与 `src` 取新的、恰好一行 `keep` 日志；真换城市（北京→上海）→ 必须采纳新值且不记 `keep`；名字相同 → 采纳新坐标、不记日志；首次解析 / 解析失败 → 原样返回（2026-12-02） |
 
-### 20-contract · 契约一致性（20 条）
+### 20-contract · 契约一致性（24 条）
 | 编号 | 查什么 |
 |---|---|
 | CON-001 | **代理端口单一配置源**：`drawer\agent-config.ps1` 里 `$AgentPort` 是唯一值；三个 ps1 dot-source 它（`-Port` 默认 0，不再写死）；代理启动写 `agent-port.txt` 与 Lively 目录 `port.js`，AHK / 壁纸都读生成物；`install.ps1` 也生成这两份。运行态再校验 `agent-port.txt` 与配置一致（2026-11-11，原 9 处写死 17433） |
@@ -122,6 +125,10 @@ powershell -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1 -Intrusive
 | CON-018 | **图标启动：带参快捷方式也必须走代理/队列**：`LaunchItem` 不许再按 `args = ""` 分流（带参 .lnk 会绕过代理直跑，AHK 祖先让鹰角启动器弹 `Load launcher failed, module init error`）；顺序必须是「代理 → 启动队列 → 直连兜底」（2026-11-08 明日方舟：终末地 `--game=Endfield --reason=4` 点一次弹一次） |
 | CON-019 | **rect 零矩形三端约定**：控制台隐藏时 `dsh.js` 必须显式上报 `x=0&y=0&w=0&h=0`（不能再退回 `aside` 兜底 —— `display:none` 的 `getBoundingClientRect()` 也是 0×0，与「没上报」无法区分）；代理 `Invoke-RectGif` 必须接受 `w=0` 并原子写 `0 0 0 0`；AHK `PanelRect` 读到 `w<=0` 必须返回零矩形且 `ConsoleUnderCursor` 判「不在控制台」（否则面板关掉后右侧栏继续吃滚轮，2026-11-11 修） |
 | CON-020 | **DockAdd 单写者**：AHK `DockAdd` 不许再 `FileAppend` / 自己拼 `DockFile()`，只能发 `AgentDockAdd(...)` → `/dock.gif?op=add`；查重、6 项上限、`Save-Dock` 原子覆盖全在代理。另断言 `op=del` 的整数 `i` 锚定行尾（`i=9831016285b4.png` 这类图标名不能被当 Int32，否则整条 add 返回 `{"ok":false}`，2026-11-11 实测踩到） |
+| CON-021 | **组件契约表与路由表对齐**：`drawer\components.md` 的「**路由**：」那一行必须把 `$script:ROUTES` 的 24 条 + `/icon/` 前缀一条不漏地列全，且不许写路由表里没有的（死路由）。管的是与 `CON-004`（项目地图 §3）**平行的第二份文档** —— 2026-11-20 实测它缺 `/log.js` `/reload.gif` `/dbg.gif` `/iconbuild.gif` `/icons.gif` 五条，排障时照它查「谁调这条接口」会查不到 |
+| CON-022 | **summon 命令表四处对齐**：`$SUMMON_CMDS`（真相）↔ `components.md` 的「**文件命令**」半句 ↔ `项目地图 §6.1` 速查表（这两处双向：漏了/多写都报）↔ `项目地图 §5` 的 `summon.cmd` 数据文件行（那一列允许 `<路径>` 占位，只要求命令名被提到）。另断言表里每个 `fn:` 都能在 `DesktopPage.ahk` 里找到同名函数定义（改名后留下死引用）。2026-11-21 实测 §5 少了 `rescan` / `rollback` / `snaptest` 三条（11-14 才加的快照回滚与重扫），照着它排障的人会以为抽屉没这两个入口 |
+| CON-023 | **summon 前缀命令：`prefix` 字段与 `SummonTick` 匹配逻辑一致**。三组断言：①静态形状 —— `SummonTick` 必须仍是「先精确（`SUMMON_CMDS.Has(cmd)`）再只对 `prefix:true` 走前缀」，`if !e.prefix` 后必须紧接 `continue`，前缀比较与取参仍是 `SubStr(cmd,1,StrLen(name))` / `SubStr(cmd,StrLen(name)+1)`；②表自洽 —— `prefix:true` 的名字必须以 `=` 结尾（否则任何以它开头的输入都被吞），`prefix:false` 的不许以 `=` 结尾（否则参数永远进不来），两两不许互为前缀（否则结果依赖声明顺序）；③可达性模拟 —— 按真实顺序跑一遍，12 条命令的样本必须各自唯一命中自己。2026-11-22 新增：这个字段此前没人盯，把 `log=` 改成 `prefix:false` 会让 `log=200` 永久不可达，而 `SummonTick` 对未知命令静默忽略、日志干净，表现成「写了 `summon.cmd` 没反应」 |
+| CON-024 | **架构图自检**：三张 HTML（`E:\DSHWORK\pkg\`，仓库外、无版本控制）必须①以 `</html>` 结尾、`div/section/table/svg/tr/td/g` 开闭相等、没有半截闭合标签（`</tr` 少个 `>` 浏览器能容忍、肉眼看不出来，2026-11-26 真踩过）；②整体图必须把 `$script:ROUTES` 里带 `.gif/.js` 尾巴的 23 条路由**一条不漏、也不许多画**（按 token 集合相等判，不按「子串出现过」—— 旧判据下图上写了 `/state.js`，`/state` 这条就永远算「有」）；不带尾巴的 `/state` 与 `/icon/` 前缀按子串判；③图里出现的路由不许是代码中不存在的（照着幻影路由排障会查空）；④图里点名的 `.ps1/.ahk/.vbs` 必须真实存在；⑤角标带「依据 dev 分支 `<code>哈希</code>` + 日期」。目录不在就 `skip`（架构图只在本机发布包目录）。目录可用 `DSH_PKG` 覆盖，便于在沙箱里做负向验证 |
 
 ### 30-security · 安全风险（8 条）
 | 编号 | 查什么 |
@@ -135,7 +142,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1 -Intrusive
 | SEC-007 | 4 份日志里没有 `sk-` 密钥明文 |
 | SEC-008 | 待办正文换行不能注入多行 —— 用**隔离实例**验（临时目录 + 独立端口 + 独立 `LOCALAPPDATA`），不写真实 `todo.txt`，因此 Safe 模式也会跑 |
 
-### 40-runtime · 运行时健康（13 条）
+### 40-runtime · 运行时健康（15 条）
 | 编号 | 查什么 |
 |---|---|
 | RUN-001 | 抽屉 / 代理 / 看门狗 / Lively 存活，且抽屉只有 1 个实例 |
@@ -151,19 +158,21 @@ powershell -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1 -Intrusive
 | RUN-011 | **抽屉文件通道可达**：写 `summon.cmd=diag`，验证 400ms 内被消费且 `wheel.log` 落了 `diag:` 快照（唯一能验到 AHK 主循环的手段） |
 | RUN-012 | **滚轮桥热跟随**：`wheel-bridge.log` 末条 `beat` 必须有 `follows=`（没有 = 桥还在跑旧脚本，旧版不会跟随抽屉重启），且 `beat target=` 要等于 `wheel-bridge.hwnd` 内容。只读文件、不碰钩子。**过渡窗口不算故障**：beat 是 60 秒一行、follow 是 5 秒一次 tick，抽屉刚重启时「最后一次 beat 之后已经有 `target: follow hwnd=<当前目标>` 行」直接判过（2026-11-09 修：旧判据只看 30 秒窗口，重启后 30~60 秒那段会直接抛红）；hwnd 文件比日志新且不到 30 秒时降级 `warn` |
 | RUN-013 | **`/log.js` 会话正文通道**：`window.__DSH_LOG="…"` 前缀、≤60000 字符（超了单线程代理会排队）、`Content-Type` 是 `application/javascript`；日志为空时 `sig` 尚未生成属正常 |
+| RUN-014 | **`wxmon.hb` 心跳新鲜**：pid 只能证明进程还在，「进程在、循环不动」这台机器上真发生过两次（2026-11-24 冻 12 小时、11-25 睡眠后延迟两分半）。判据 = 心跳文件存在、内容是 `ts=<epoch毫秒>`、不晚于当前时间 120s 以上、mtime 距今 ≤900s（3 个周期）；机器恢复通电不足 900s 时只报数值不判红 |
+| RUN-015 | **`hwmon.hb` 心跳新鲜**：与 `RUN-014` 同构（2026-11-26 加）。`hwmon` 每 2 秒写一次 `hw-data.js`，卡住时硬件面板只是冻在最后一帧、pid 判活看不出来；判据 = 心跳文件存在、内容 `ts=<epoch毫秒>`、mtime 距今 ≤180s（2s × 90 轮，与 `ensure-all` 采样段的阈值一致），机器恢复通电不足 180s 时只报数不判红 |
 
-### 50-resilience · 健壮性与容量（19 条）
+### 50-resilience · 健壮性与容量（24 条）
 | 编号 | 查什么 |
 |---|---|
 | RES-001 | `wheel.log` / `dsh-run.log` **有 256KB 轮转**（查写入方代码里的阈值 + `FileMove`/`Move-Item` 改名，不只看尺寸）+ 未超 1MB |
-| RES-002 | 有上限的 4 份日志未超限 |
+| RES-002 | 有上限的 5 份日志未超限（2026-11-29 加 `dock-add-host.log`） |
 | RES-003 | 安装目录 `.bak` 堆积情况（`layout.bak`/`hidden.bak` 是 `--selftest` 的功能文件，不算堆积） |
 | RES-004 | `launch-queue.txt` 无残留（有残留=点了图标没反应） |
-| RES-005 | 数据落盘用 tmp + 原子覆盖（hw / wx / 代理侧 todo、todo-data、dock 共六处） |
+| RES-005 | 数据落盘用 tmp + 原子覆盖（hw / wx / 代理侧 todo、todo-data、dock 六处，**外加 `dock-add-host.ps1` 的 `dock.txt` / `dock-add.state`**）。宿主那侧 2026-11-28 才补：它原来 `WriteAllLines` 直写，而 `dock.txt` 每次 `/dock.js` 都被读、`/launchpath.gif` 的白名单也读它 —— 静态四条（有 `Write-Atomic`、里面是 `Move-Item -Force`、不再 `WriteAllLines($dock)`、不再 `WriteAllText($state)`）+ 活体（把 `Write-Atomic` 取出来在临时目录真跑：内容换掉、不留 `.tmp`、目标不存在时也建得出来） |
 | RES-006 | `panel-rect.txt` 是 4 个 0..10000 的整数 |
 | RES-007 | 看门狗没有「还在发生」的重启风暴：①**`restart FAILED` 只报仍然失败的**——最近 60 分钟内失败过，或最后一次动手失败之后没有成功重启；几小时前排掉的历史失败写成 detail 不报红（机器满载时冷启动十几秒，看门狗会正常记一条 FAILED，下一轮就好了）；②「10 分钟内 ≥3 次」的风暴按**风暴窗口的最后一次**（`$burstEnd`，不是全局最后一次重启）算是否还在发生 —— 一次合法的单发自愈不该把几小时前的旧风暴重新标成"仍在发生"（2026-11-15 修） |
 | RES-008 | `start-all.log` **最近一轮**走到 `done`、无 `STILL DOWN`。按 `start: appDir=` 切轮次，不拿末尾 N 行一刀切（一轮只写 4~6 行，40 行窗口里能躺 8 轮，一次失败会连着红七八轮）；最新一轮若还在跑（无 `done` 且 ≤120 秒）先跳过、判上一轮；**没 `done` 又超过 120 秒 = 卡住了**（2026-11-05 `start-all.vbs` 漏 `Dim`，wscript 弹不可见模态框，日志停在中途、计划任务一直 `Running`，旧判据只会报 `STILL DOWN` 或干脆看不出来） |
-| RES-009 | `hw-data.js` ≤15s、`wx-data.js` ≤330s 在更新 |
+| RES-009 | `hw-data.js` ≤15s、`wx-data.js` ≤330s 在更新。**过期不必然是故障**：机器刚从睡眠恢复（事件 `Power-Troubleshooter 1` / `Kernel-Power 107`）不足 900s、或采样进程刚启动时降 `warn` 并写清原因（睡眠会冻结 `Start-Sleep` 的计时，2026-11-25 首跑就是这么假红 43853s）；机器醒满 900s 仍过期才判红。宽限期固定在 900s（= `ensure-all` 判 wxmon 假死的阈值），不按年龄放开 |
 | RES-010 | `scroll.dat` 有上限：写入方超 64KB 截断（`$script:SCROLL_MAX`）、读取方超 1MB 兜底；否则消费方一停就只增不减，而 `Take-Scroll` 是整份 `ReadAllText`，会拖死单线程代理 |
 | RES-011 | **启动队列「删掉才算消费」**：`agent-watch.ps1`（1s 一轮）与 `ensure-all.ps1`（2min 一轮）消费 `launch-queue.txt` 时不许再用 `Remove-Item -Force -ErrorAction SilentlyContinue`（两处的错误偏好都是静默，删失败不抛也不记 → 队列留着 → 下一次 tick 把同一批路径**再启动一遍**）；必须有 `File::Delete` + `Test-Path` 复核 + `$consumed` 闸，且启动循环在闸内（2026-11-08 修） |
 | RES-012 | **信标落盘也原子替换**：`Invoke-RectGif` / `Invoke-SummonGif` 必须 tmp + `Move-Item -Force` 覆盖 `panel-rect.txt` / `summon.cmd`。AHK 每 400ms 读这两个文件，而 `SummonTick` **读完无论读成什么都会删文件** —— 直写时「存在但为空」的那一瞬就等于命令被静默吞掉；另带一条活体并发探针（连打 `/rect.gif` 的幂等值 30 轮 × 每轮读 6 次，读到空/字段不足 4 个即失败） |
@@ -174,6 +183,13 @@ powershell -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1 -Intrusive
 | RES-017 | **审计轮转互斥**：`audit.log` 的 AHK 与代理两个轮转者必须共用 `Global\DesktopPage_audit` 命名互斥体，`WaitForSingleObject` / `WaitOne(250)` 抢到锁后**复检真实尺寸**再改名；抢不到就跳过本轮。否则两端同时越过 2MB 时，后一个会把 `.1` 覆盖成刚建的小文件，前一个 2MB 历史丢失（2026-11-11 修） |
 | RES-018 | **AHK 滚动写入有 64KB 上限；桥日志改名成功才截空**：`AgentScroll` 追加前必须 `FileGetSize(SCROLL_FILE) > 65536` 先截空（读取方 1MB 兜底是第二道，不是唯一一道）；`wheel-bridge.ps1` 的 `Log()` 不许再 `File.Copy` + 截空，必须 `File.Replace` / `File.Move` 成功后才 `WriteAllText(empty)`（2026-11-11 修） |
 | RES-019 | **代理重启只有一个动手者**：`agent-watch.ps1`（5s 一轮）与 `ensure-all.ps1`（2min 一轮）原来都会 `taskkill` + 重新拉起代理，2026-11-14 21:39~22:06 两者交替动手把重启打成了风暴（`watch: restart FAILED` 与 `ensure: agent restart FAILED` 混着出现）。现在唯一权威是看门狗：`ensure-all.ps1` 只在 `-not (ProcAlive $agentPid)`（进程根本不在）时补起一个并记 `ensure: agent missing … started`，「在但不健康」只记 `ensure: agent alive but unhealthy …, left to watch`、**不许再 `taskkill`**；静态同时咬住看门狗仍保留 `taskkill.exe /PID $pid2` 与 `watch: restart ` 结论行，防止收敛过头变成两边都不动手（2026-11-15 收敛） |
+| RES-020 | **采样进程看护（`ensure-all` 3b 段）**：表驱动管两个采样进程（2026-11-26 从「只管 wxmon」扩到 `wxmon` + `hwmon`）。静态咬住「`wxmon` 阈值 900s（300s×3）/ `hwmon` 阈值 180s（2s×90）」「两个心跳文件都要看」「卡死留痕」「复核后心跳前进就放走」；再在沙箱里用桩函数跑三形态 —— 两个 pid 都缺失时各补起一次、只有 `wxmon` 心跳 2000s 前时只重拉它（`hwmon` 心跳新鲜不许被杀）、两个都新鲜时**零动作**（段里的 `taskkill` 打的是真实探测过不存在的 pid）。这条段 2026-11-24 加上时只有手测证据。**2026-11-29 再补三条**：`verify.ps1` 的采样自检里两个阈值必须与 `ensure-all` 逐字一致（180 / 900 —— 同一常量写两处是本仓库的老病，改一处忘另一处会让自检按旧阈值放过真卡死），且它必须看心跳文件（只判 pid 会放过「进程在但不动」） |
+| RES-021 | **睡眠恢复后采样不拖延**：`wxmon` 主循环不许再 `Start-Sleep -Seconds $Interval`（系统睡眠会冻结它，醒来后仍要睡完剩余时间），必须按墙钟算 `$deadline = (Get-Date).AddSeconds($Interval)` 并 5 秒粒度轮询、睡过头记 `wake gap`；`hwmon`（2s 一轮）不许跟着改 |
+| RES-022 | **代理看护的行为级护栏（`ensure-all` 代理段）**：`RES-019` 只做静态文本断言，能在 `elseif (-not (AgentHealthy))` 分支里塞一句 `StartHidden` 而不被它发现（文本上仍然没有 `taskkill`、`left to watch` 也还在），行为却变回「每 2 分钟拉起一个新代理」。这条把代理段取到沙箱、用桩函数跑三形态：pid 不在 → 恰好补起一次；pid 在但不健康 → 只记 `left to watch`、**不许拉也不许杀**；pid 在且健康 → 一个动作一行日志都不许有 |
+| RES-023 | **快捷启动栏宿主有看护（`ensure-all` 4b 段）**：`dock-add-host.ps1` 原来只在登录时被拉起一次、之后没人管，挂了的表现是「点＋没反应」（代理只写 `dock-add.trigger`），而那条 trigger 会一直留着、下次登录自己弹框。要求和 `dock-add-host.ps1` 里新建互斥体时用的名字**逐字一致**（错一个字符就变成每 2 分钟拉一个立刻退出的进程，而日志看起来很像是它在自愈），只按互斥体判活（扫命令行会被探针命令误匹配）；**三处**（宿主 / `ensure-all` / `verify.ps1`）的互斥体名必须逐字一致 —— 只改前两处、漏了自检，自检就永远报「宿主没在跑」（那是 info，不挡退出码，慢慢就没人信了）；沙箱两形态：互斥体在 → 零动作、不在 → 恰好拉起一次。**2026-11-29 补 6 条**（宿主自己写日志）：日志必须落在安装目录的 `dock-add-host.log`、必须有 `Log()` 函数、`Add-Type` 失败与启动成功都要留痕（前者是「起来就退」最常见的一种，缺它就只看到 `ensure-all` 每 2 分钟拉一次）、超 256KB 必须**改名成 `.1`** 而不是截空（截空会把唯一的历史抹掉） |
+| RES-024 | **采样写盘失败要留痕（心跳新鲜 ≠ 数据写进去了）**：两个采样脚本的写盘分支原来都是 `try { … } catch { }` —— 壁纸目录被换掉 / 权限变了 / 文件被占住时异常被吞掉，而心跳照旧每轮刷新，于是 `ensure-all` 判「它在转」、`verify.ps1` 判「心跳新鲜」、`RUN-014/15` 全绿，面板却冻在最后一帧（只有 `RES-009` 会报，而它还可能被「机器刚睡醒」的宽限解释成 warn）。三段判据：①静态 —— 两个脚本必须把写盘失败写进自己的日志（`hwmon.log` / `wxmon.log`，含 `write failed` 与 `write ok (recovered`）、`Move-Item` 必须带 `-ErrorAction Stop`（本仓库常驻脚本的 `$ErrorActionPreference` 都是 `SilentlyContinue`，不加它函数会把失败当成成功）、换壁纸目录要留 `dir:`、启动要留 `start pid=… dir=…`；②静态 —— `verify.ps1` 在心跳之外必须再看壁纸目录里那份数据文件的 mtime（心跳只说循环在转，不说数据写进去了）；③活体 —— 把 `hwmon.ps1` 拷进沙箱（互斥体加 `_SANDBOX`、`LOCALAPPDATA` 指沙箱、目录复核间隔 1 秒），先用同名目录挡住 `hw-data.tmp` → 必须写失败 + 留痕 + 心跳照旧；移开障碍 → 必须自己恢复；把沙箱壁纸目录搬走 → 必须自己跟到含 `dsh.js` 的新目录（2026-11-30） |
+| RES-025 | **天气取数失败要留痕（源挂了不许只剩一个不动的 `upd`）**：`wxmon.ps1` 的失败分支只把上次正文重写一遍并刷新 `ts`，姿势本身是对的（壁纸不会卡在旧值上），但它**一行日志都不写** —— 天气源挂三个小时，`wx-data.js` 的 mtime 每 300s 照旧前进，于是 `RES-009`、`verify.ps1` 的数据文件新鲜度、`wxmon.hb` 心跳全绿，屏幕上只有一个不再变化的 `upd`（与 11-24「进程活着但不动」、11-30「心跳新鲜但没写盘」同一族）。判据：①静态 —— 必须有 `weather: fetch failed` / `weather: recovered after` / `$weatherFailN++` / 限流（`TotalMinutes -ge N`），且这些日志必须在 `catch` 分支里（只在注释里写不算）；②活体 —— 把脚本拷进沙箱（互斥体加 `_SBX`、`LOCALAPPDATA` 与 `DSH_WALLPAPER` 指沙箱、**所有外网主机换成 `127.0.0.1:9`**），种一份 `wx-data.js`：必须留下失败日志、几秒内多轮只记 1 行（限流）、上次正文（`city` / `temp`）原样保留且 `ts` 前进（2026-12-01） |
+| RES-026 | **采样进程刚起时不许误报「心跳不存在」**：`wxmon` 启动要先定位（系统定位 8s + 反查 6s/8s + IP 三家，全失手 40 秒以上），而心跳原来只写在循环末尾 —— 这段窗口里 `verify.ps1` 判 `[FAIL] wxmon 不健康（心跳文件不存在）—— 自愈也没成功`（实测 2026-12-02 02:12，进程完全正常）；同时 `ensure-all` 的 `$spAge=-1` 让两个分支都不进（真卡死在首次定位里反而没人管）。判据：①静态 —— `Write-WxHb` 必须在**pid 落盘之后、`Resolve-Loc` 之前**被调用一次，且循环里还要继续刷（`Write-WxHb` ≥ 3 处）；`verify.ps1` 要认「刚起」（看 `StartTime`）且宽限有上界（300 秒），且该分支必须排在判 FAIL 之前；②活体 —— 沙箱里把 `Resolve-Loc` 换成 `Start-Sleep 25` 模拟慢启动，心跳必须 8 秒内出现；③活体 —— `verify.ps1 -InstallDir` 指向假安装目录：「pid 在、没有心跳」且进程刚起 → 只记 info；换成存在 600 秒以上的进程 → 仍然 FAIL（2026-12-02） |
 
 ### 60-data · 数据完整性（9 条）
 | 编号 | 查什么 |
@@ -188,7 +204,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1 -Intrusive
 | DAT-008 | **待办生成物整份替换**：`SyncTodoFile` 不许「先 `FileDelete(TODO_JS)` 再 `FileAppend`」（删成功后有「文件不存在」空窗，壁纸 10 秒热加载会读到空面板；删失败则追加在旧内容后面，每次同步再叠一份 `__TODO_TS`，只增不减且 `node --check` 照样过）；必须走 `WriteFileAtomic`（tmp + `FileMove`，`UTF-8-RAW` 与代理侧一致）。活体看真实 `todo-data.js` 是否只有 1 份定义（2026-11-10 修） |
 | DAT-009 | **图标重建失败时不毁旧图标**：在临时副本上把 `Add-Type` 换成必抛异常，验证「非 0 退出 + 旧图标原样保留 + `icons.new-*` 暂存目录清理干净 + stderr 有 `add-type` 提示」。判据用 `ProcessStartInfo` 起子进程（本机 PS 5.1 的 `Start-Process -RedirectStandard*` 有 bug，会以「测试手法坏了」的形状假红，2026-11-15 修） |
 
-合计 90 条。
+合计 106 条。
 
 ---
 
@@ -235,7 +251,11 @@ Test-Case XXX-002 '分类' '需要人工判断的' low {
 - **RES-014 会往 `wheel.log` 追加一行 `diag:`**（与 RUN-011 同类，走文件通道写 `summon.cmd=diag`）。
 - **临时探针绝不放 `tests\out`**：`STA-002`（BOM）与 `STA-004`（Parser 全量 `.ps1`）会扫到，放进去就是假红；一律放 `%TEMP%`，跑完删。
 - **RES-015 / DAT-008 / RES-016 各会写一份临时目录**（`%TEMP%\dsh_audit_*` / `dsh_todo_*` / `dsh_rot_*`）：`RES-015` 把 `Write-Audit` 取出来跑一次轮转，`DAT-008` 只读真实 `todo-data.js`，`RES-016` 先把 `.1` 用只读句柄占住再造一次「改名失败」；跑完自己删目录，**不碰真实 `audit.log`**。
+- **RES-024 会起一个沙箱 `powershell` 子进程**（`%TEMP%\dsh_hwwrite_*`：`hwmon.ps1` 副本 + 假壁纸目录 + 假 `LOCALAPPDATA`），跑 3~20 秒后自己杀掉并删目录；互斥体带 `_SANDBOX` 后缀，**不会碰真实采样进程**，也不会写真实 `hw-data.js`。它只在沙箱目录里读写。
+- **`RES-025` 同样会起一个沙箱 `powershell` 子进程**（`%TEMP%\dsh_wxfail_*`：`wxmon.ps1` 副本 + 假壁纸目录 + 假 `LOCALAPPDATA`），不同之处是它把**所有外网主机都换成 `127.0.0.1:9`**（必然连不上），所以除建进程外不产生任何出网请求；互斥体带 `_SBX` 后缀、`wx-data.js` 只写沙箱目录，跑完自己杀掉进程并删目录 —— **不会碰真实 wxmon，也不会写真实 `wx-data.js`**。它要跑 10~30 秒（等第一行失败日志），是全套里第二慢的一条。
+- **`RES-026` 会起两个沙箱子进程**（`%TEMP%\dsh_hbearly_*`：跑一份「`Resolve-Loc` 已被换成 `Start-Sleep 25`」的 `wxmon.ps1` 副本，互斥体带 `_HB` 后缀；`%TEMP%\dsh_vfyhb_*`：给 `verify.ps1 -InstallDir` 用的假安装目录，另配一个 `Start-Sleep 120` 的桩进程冒充「刚起的采样」），跑 3~8 秒后自己杀掉并删目录 —— **不碰真实 wxmon，也不写真实 `wx-data.js`**。
 - **用例里绝对不要用 `/summon.gif` 造测试数据**：那条路由只认 `d=1|hide`，其余一切（包括 `d=diag`）都会写成 `show` —— 深夜跑测试会把抽屉弹到用户脸上（2026-11-09 踩过，改成直接写 `summon.cmd` 文件）。
+- **`STA-022` 只校验仓库里的 `drawer\ensure-all.ps1`**：游戏守卫本体（`SessionGuard.exe` / `.ini`）装在 `%LOCALAPPDATA%\SessionGuard\`、**不在本仓库**，所以这条只咬「守卫联动代码还在不在、判据对不对」，不检查守卫本身是否在跑 —— 换了台没装守卫的机器它照样绿（那是对的：没守卫就该正常补抽屉）。守卫**运行时**状态看 `verify.ps1` 的「游戏守卫（库外进程）」段：进程 + 心跳两项，给了 10 分钟宽限（`ensure-all` 每 2 分钟自愈，按秒判会假红）。
 - **AHK 不能靠 `/validate` 证明没问题**：本机 `AutoHotkey64.exe /validate <script>` 返回 exit=0 且无任何输出（既不是 Syntax OK，也不是失败），所以别把它当验收。 `DesktopPage.ahk` 只查编码、函数定义位置、原子写模式这些静态特征；**改完仍要重启抽屉看 `wheel.log` / `audit.log` 里动作对不对**。`RUN-011` 只能证明"主循环还在转"。滚轮判定层可脚本化验证：`summon.cmd` 写 `classify=<hwnd>`，壁纸页 WebView2 的 RenderWidgetHost 应回 `desk=1`（root=Progman），Chrome 的应回 `desk=0`。
 - **`schtasks` 被拉黑**：所以测试不验证计划任务是否注册（那是 `verify.ps1` 用 `Get-ScheduledTask` 查的，走的是 COM 不是 exe）。
 - **本机 PS 5.1 的 `Start-Process -RedirectStandardInput/-Output/-Error` 有 bug**：任何一条重定向都会抛「已添加项。字典中的关键字:“path”所添加的关键字:“Path”」，与本仓库代码无关（`Start-Process -FilePath cmd.exe -RedirectStandardOutput x.txt -Wait` 单行即可复现，裸 `ProcessStartInfo` 反而正常）。所以**测子里要拿子进程的输出，一律用 `ProcessStartInfo` + `ReadToEndAsync()`**（`DAT-009`、`tests\ai-review.ps1` 均已改成这套）。历史上它把 `DAT-009` 变成假红、把夜间巡检的「AI 点评」变成永远空的（小工 exit 5、0 字节），2026-11-15 才定位到。

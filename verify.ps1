@@ -46,7 +46,7 @@ function Read-Pid([string]$file) {
 }
 
 Write-Host "== 文件"
-foreach ($f in @('AutoHotkey64.exe','DesktopPage.ahk','dsh-agent.ps1','agent-watch.ps1','agent-config.ps1','ensure-all.ps1','ensure-all.vbs','start-all.vbs','hwmon.ps1','wxmon.ps1','items.tsv','layout.dat')) {
+foreach ($f in @('AutoHotkey64.exe','DesktopPage.ahk','dsh-agent.ps1','agent-watch.ps1','agent-config.ps1','ensure-all.ps1','ensure-all.vbs','start-all.vbs','hwmon.ps1','wxmon.ps1','wheel-bridge.ps1','dock-add-host.ps1','items.tsv','layout.dat')) {
     if (Test-Path (Join-Path $InstallDir $f)) { Ok "$f 存在" } else { Bad "$f 缺失（$InstallDir）" }
 }
 
@@ -80,6 +80,152 @@ if ($watchPid -gt 0 -and (Get-Process -Id $watchPid -ErrorAction SilentlyContinu
     Bad "代理看门狗未运行（假死时没人重启代理）"
 }
 
+Write-Host "== 快捷启动栏宿主"
+# dock-add-host.ps1 由 start-all.vbs 在登录链末段拉起一次，2026-11-27 起由 ensure-all 每 2 分钟看护
+# （判活只认它自己持有的互斥体，不扫命令行）。它挂了**不留任何日志**，表现只是「抽屉顶栏点＋没反应」，
+# 以前只能翻 ensure-all.log 才知道它被补起过 —— 自检里得能看见它。
+# 只有「反复被拉起」才判失败：ensure-all 2 分钟一轮，正常只在开机补一次；20 分钟内 3 次以上说明
+# 它起来就退（Add-Type 装不上 WinForms / 互斥体名对不上），那种状态下点＋永远是没反应的。
+$dockMtx = $false
+try {
+    $dm = [System.Threading.Mutex]::OpenExisting('Global\DesktopPage_dockpick')
+    $dm.Dispose()
+    $dockMtx = $true
+} catch { $dockMtx = $false }
+if ($dockMtx) {
+    Ok "快捷启动栏宿主运行中（互斥体 Global\DesktopPage_dockpick 在）"
+} else {
+    $dlog = Join-Path $InstallDir 'ensure-all.log'
+    $nStart = 0
+    if (Test-Path $dlog) {
+        $nowD = Get-Date
+        foreach ($ln in @(Get-Content $dlog -Tail 300 -Encoding utf8)) {
+            if ($ln -notmatch 'ensure: dock-add-host missing') { continue }
+            # ensure-all 的 Log() 只写 MM-dd（没有年份），跨年靠「超过未来一天就减一年」兜
+            $m2 = [regex]::Match($ln, '^(\d{2})-(\d{2})\s+(\d{2}):(\d{2}):(\d{2})')
+            if (-not $m2.Success) { continue }
+            try {
+                $dt2 = [datetime]::ParseExact(($m2.Groups[1].Value + '-' + $m2.Groups[2].Value + ' ' + $m2.Groups[3].Value + ':' + $m2.Groups[4].Value + ':' + $m2.Groups[5].Value), 'MM-dd HH:mm:ss', $null)
+                if ($dt2 -gt $nowD.AddDays(1)) { $dt2 = $dt2.AddYears(-1) }
+                if (($nowD - $dt2).TotalMinutes -le 20) { $nStart++ }
+            } catch { }
+        }
+    }
+    if ($nStart -ge 3) {
+        Bad ("快捷启动栏宿主没站住：20 分钟内被 ensure-all 拉起 " + $nStart + " 次（起来就退，看 dock-add-host.ps1 的 Add-Type / 互斥体名；这期间点＋没反应）")
+    } else {
+        Info "快捷启动栏宿主没在跑（ensure-all 每 2 分钟会补一次；这期间点＋没反应）"
+    }
+}
+
+Write-Host "== 采样进程（hwmon / wxmon）"
+# 这两个进程各自每轮写一份数据（hwmon 2 秒、wxmon 300 秒），并刷自己的 *.hb 心跳。
+# 判活必须看心跳、不能只看 pid：2026-11-24 wxmon 卡在 DNS 解析上 12 小时 —— 进程一直在、
+# wxmon.log 停在原地、wx-data.js 冻在最后一帧，pid 判活完全看不出来（那次只有 RES-009 报了）。
+# 2026-11-30 起再加一档：心跳只证明「循环在转」，不证明「数据写进了壁纸目录」。两个采样脚本的
+# 写盘失败分支原来都是 catch { }（目录被换掉 / 权限变了 / 文件被占住），那种时候心跳照旧新鲜、
+# 面板却冻住 —— 所以单独看一眼壁纸目录里那份数据文件的 mtime。两个脚本现在也会把写盘失败记进
+# 自己的日志（hwmon.log / wxmon.log），红了先看那里的 write failed 行。
+# 宽限两档：
+#   ① 机器开机不足 900 秒 → 只记 info。睡眠会冻结 Start-Sleep 的计时（2026-11-25 实测：
+#      醒来后还要把剩余 300 秒睡完），刚唤醒时心跳必然很老，按秒判是假红制造机。
+#   ② 心跳过期但不超过「阈值 + 900 秒」→ 只记 info。ensure-all 每 2 分钟一轮，会「心跳老化
+#      → 复核 → 定点杀 → 当场重拉」，刚过期的那一刻正是它在干活的时候。
+# 超过两档才 FAIL：那时自愈也已经失败了（与游戏守卫那段同一个理由）。
+$bootAge = -1
+try { $bootAge = [int]((Get-Date) - (Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime).TotalSeconds } catch { $bootAge = -1 }
+
+# 壁纸目录：与 hwmon.ps1 / wxmon.ps1 的 Resolve-WallpaperDir 同一套优先级
+# （DSH_WALLPAPER → Lively 的 WallpaperLayout.json → 含 dsh.js 的最新副本）。
+# 解析不到就只跳过「数据新鲜度」这一档，别的判据照旧 —— 自检不该因为没装 Lively 整段哑掉。
+$wallDir = ''
+try {
+    if ($env:DSH_WALLPAPER -and (Test-Path -LiteralPath (Join-Path $env:DSH_WALLPAPER 'index.html'))) {
+        $wallDir = $env:DSH_WALLPAPER
+    }
+    if (-not $wallDir) {
+        $lay = Join-Path $env:LOCALAPPDATA 'Lively Wallpaper\WallpaperLayout.json'
+        if (Test-Path -LiteralPath $lay) {
+            $j = [System.IO.File]::ReadAllText($lay, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+            foreach ($it in @($j)) {
+                $wp = [string]$it.LivelyInfoPath
+                if ($wp -and (Test-Path -LiteralPath (Join-Path $wp 'dsh.js'))) { $wallDir = $wp; break }
+            }
+        }
+    }
+    if (-not $wallDir) {
+        $best = ''; $bestTs = [datetime]::MinValue
+        foreach ($d in @(Get-ChildItem (Join-Path $env:LOCALAPPDATA 'Lively Wallpaper\Library\wallpapers') -Directory -ErrorAction SilentlyContinue)) {
+            if (-not (Test-Path -LiteralPath (Join-Path $d.FullName 'dsh.js'))) { continue }
+            if ($d.LastWriteTime -gt $bestTs) { $best = $d.FullName; $bestTs = $d.LastWriteTime }
+        }
+        $wallDir = $best
+    }
+} catch { $wallDir = '' }
+
+foreach ($smp in @(
+        @{ Name = 'hwmon'; Limit = 180; Data = 'hw-data.js' }
+        @{ Name = 'wxmon'; Limit = 900; Data = 'wx-data.js' }
+    )) {
+    $nm = $smp.Name
+    $lim = [int]$smp.Limit
+    $spid = Read-Pid (Join-Path $InstallDir ($nm + '.pid'))
+    $alive = ($spid -gt 0 -and [bool](Get-Process -Id $spid -ErrorAction SilentlyContinue))
+    $beatF = Join-Path $InstallDir ($nm + '.hb')
+    $age = -1
+    if (Test-Path $beatF) { try { $age = [int]((Get-Date) - (Get-Item $beatF).LastWriteTime).TotalSeconds } catch { $age = -1 } }
+    # 数据文件在壁纸目录（不在 DesktopPage）：心跳新鲜而这份不更新 = 写盘失败 / 换了目录
+    $dAge = -1
+    if ($wallDir) {
+        $dF = Join-Path $wallDir $smp.Data
+        if (Test-Path -LiteralPath $dF) { try { $dAge = [int]((Get-Date) - (Get-Item -LiteralPath $dF).LastWriteTime).TotalSeconds } catch { $dAge = -1 } }
+    }
+    $hbOk = ($alive -and $age -ge 0 -and $age -le $lim)
+    $dataOk = ((-not $wallDir) -or ($dAge -ge 0 -and $dAge -le $lim))
+    if ($hbOk -and $dataOk) {
+        if ($wallDir) {
+            Ok ($nm + " 运行中且心跳新鲜（pid=" + $spid + "，" + $age + " 秒前，阈值 " + $lim + "s；" + $smp.Data + " " + $dAge + " 秒前）")
+        } else {
+            Ok ($nm + " 运行中且心跳新鲜（pid=" + $spid + "，" + $age + " 秒前，阈值 " + $lim + "s；没解析到壁纸目录，数据新鲜度未判）")
+        }
+        continue
+    }
+    # 心跳文件不存在 ≠ 坏了（2026-12-02）：手动重启 wxmon 后 6 秒跑自检，报的是「心跳文件不存在
+    # —— 自愈也没成功，面板会冻在最后一帧」，而进程完全正常 —— 它正卡在首次定位上（系统定位 8s
+    # + 反查 6s/8s + IP 三家，全失手时 40 秒以上）。那段时间里心跳一次都还没写，于是这段判据
+    # 既冤枉了采样进程，又给出一个查不下去的结论。先看进程多大：刚起 300 秒内只记 info。
+    # （ensure-all 的采样段对「pid 在、心跳文件不在」是零动作，不会因此杀掉它。）
+    if ($alive -and $age -lt 0) {
+        $procAge = -1
+        try { $procAge = [int]((Get-Date) - (Get-Process -Id $spid -ErrorAction Stop).StartTime).TotalSeconds } catch { $procAge = -1 }
+        if ($procAge -ge 0 -and $procAge -le 300) {
+            Info ($nm + " 刚起 " + $procAge + " 秒，还没写第一份心跳（首次定位最长 40 秒），等一轮再看")
+            continue
+        }
+    }
+    $bits = @()
+    if (-not $alive) {
+        if ($spid -gt 0) { $bits += ("进程不在（pid=" + $spid + " 已死）") } else { $bits += '进程不在（没有 pid 记录）' }
+    }
+    if ($age -lt 0) { $bits += '心跳文件不存在' }
+    elseif ($age -gt $lim) { $bits += ("心跳 " + $age + "s 没更新（阈值 " + $lim + "s）") }
+    if (-not $dataOk) {
+        if ($dAge -lt 0) { $bits += ($smp.Data + " 不在壁纸目录（" + $wallDir + "）") }
+        else { $bits += ($smp.Data + " 已 " + $dAge + "s 没更新（阈值 " + $lim + "s，心跳却还在刷 —— 写盘失败）") }
+    }
+    $why = ($bits -join '，')
+    $hintTail = ''
+    if (-not $dataOk) { $hintTail = '；看 ' + $nm + '.log 的 write failed 行' }
+    $staleAge = if ($dataOk) { $age } else { $dAge }
+    if ($bootAge -ge 0 -and $bootAge -le 900) {
+        Info ($nm + " 不健康（" + $why + "），但机器开机才 " + $bootAge + " 秒 —— 唤醒 / 刚启动期间正常，等 ensure-all 拉" + $hintTail)
+    } elseif ($staleAge -ge 0 -and $staleAge -le ($lim + 900)) {
+        Info ($nm + " 不健康（" + $why + "），仍在恢复宽限内（ensure-all 每 2 分钟补一次）" + $hintTail)
+    } else {
+        Bad ($nm + " 不健康（" + $why + "）—— 自愈也没成功，面板会冻在最后一帧" + $hintTail)
+    }
+}
+
 Write-Host "== 代理心跳与端口"
 $hb = Join-Path $InstallDir 'dsh-agent.hb'
 if (Test-Path $hb) {
@@ -90,6 +236,54 @@ if (Test-Path $hb) {
     Info "dsh-agent.hb 不存在（代理从没起来过）"
 }
 if (Test-Tcp $AgentPort 600) { Ok "127.0.0.1:$AgentPort 可连接" } else { Bad "127.0.0.1:$AgentPort 连不上（代理没监听）" }
+
+Write-Host "== 游戏守卫（库外进程 SessionGuard）"
+# 守卫装在 %LOCALAPPDATA%\SessionGuard\，**不在本仓库**。它只做一件事：`[games]` 名单里有游戏
+# 在跑时让 AutoHotkey 退出（先 WM_CLOSE、1.5s 不退强杀），免得反作弊看见抽屉。它与桌面系统
+# 没有编译依赖，所以**没装不算失败**（换机 / 不玩游戏的机器本来就不会有）。
+# 判据给了 10 分钟宽限：ensure-all 每 2 分钟自愈一次，刚被重拉的那几秒里「进程在但心跳还没刷」
+# 或「进程还没起来」都是正常过渡，按秒判会变成每次重启都假红（11-14 那串 restart FAILED 的教训）。
+# 超过 10 分钟还没恢复，说明自愈也失败了，那时才判 FAIL，并把 ensure-all 里最后一次失败原文带上。
+$guardExe = Join-Path $env:LOCALAPPDATA 'SessionGuard\SessionGuard.exe'
+if (-not (Test-Path -LiteralPath $guardExe)) {
+    Info "本机没装游戏守卫（$guardExe 不存在）—— 与桌面系统无依赖，跳过"
+} else {
+    $guardDir   = Split-Path -Parent $guardExe
+    $guardBeat  = Join-Path $guardDir 'guard-heartbeat.txt'
+    $guardPidF  = Join-Path $guardDir 'guard.pid'
+    $guardProcs = @(Get-Process -Name 'SessionGuard' -ErrorAction SilentlyContinue)
+    $gAge = -1
+    if (Test-Path -LiteralPath $guardBeat) {
+        try { $gAge = [int]((Get-Date) - (Get-Item -LiteralPath $guardBeat).LastWriteTime).TotalSeconds } catch { $gAge = -1 }
+    }
+    $gProcOk = ($guardProcs.Count -gt 0)
+    $gBeatOk = ($gAge -ge 0 -and $gAge -le 60)
+    if ($gProcOk) { Ok ("游戏守卫运行中 (pid " + ($guardProcs.Id -join ',') + ")") }
+    else { Info "游戏守卫没在跑（ensure-all 每 2 分钟会补一次）" }
+    if ($gBeatOk) { Ok ("守卫心跳新鲜（{0:N0} 秒前）" -f $gAge) }
+    elseif ($gAge -lt 0) { Info "guard-heartbeat.txt 不存在（守卫从没写过心跳）" }
+    else { Info ("守卫心跳已 {0:N0} 秒没更新（>60s 视为卡死，ensure-all 会按 guard.pid 重拉）" -f $gAge) }
+
+    if (-not ($gProcOk -and $gBeatOk)) {
+        # 「多久没恢复」以心跳为准；心跳文件都没有就看 guard.pid，两个都没有 = 从没起来过，只提示
+        $gStale = $gAge
+        if ($gStale -lt 0 -and (Test-Path -LiteralPath $guardPidF)) {
+            try { $gStale = [int]((Get-Date) - (Get-Item -LiteralPath $guardPidF).LastWriteTime).TotalSeconds } catch { $gStale = -1 }
+        }
+        if ($gStale -gt 600) {
+            $gFail = $null
+            $egl = Join-Path $InstallDir 'ensure-all.log'
+            if (Test-Path $egl) {
+                $el = @(Get-Content $egl -Tail 200 -Encoding utf8 | Where-Object { $_ -match 'SessionGuard start FAILED' })
+                if ($el.Count -gt 0) { $gFail = $el[-1].Trim() }
+            }
+            if ($gFail) { Bad ("游戏守卫已 {0:N0} 秒没恢复，自愈也失败过：{1}" -f $gStale, $gFail) }
+            else { Bad ("游戏守卫已 {0:N0} 秒没恢复（进程={1}，心跳={2}s）—— 这期间开游戏，抽屉可能被误拉起" -f $gStale, $gProcOk, $gAge) }
+        } else {
+            Info ("守卫正在恢复中（进程=" + $gProcOk + "，心跳=" + $gAge + "s），10 分钟内不算失败")
+        }
+    }
+}
 
 Write-Host "== HTTP 接口"
 $state = ''
@@ -126,16 +320,71 @@ Write-Host "== 日志健康"
 $wheel = Join-Path $InstallDir 'wheel.log'
 if (Test-Path $wheel) {
     $wl = @(Get-Content $wheel -Tail 400 -Encoding utf8)
-    $errs = @($wl | Where-Object { $_ -match 'ERROR' })
-    if ($errs.Count -eq 0) { Ok "wheel.log 末 400 行无 ERROR" } else { Bad ("wheel.log 有 $($errs.Count) 条 ERROR，末条：" + $errs[-1]) }
+    # 「末 400 行出现过 ERROR 就失败」是假红制造机（与 start-all.log 的 -Tail 12 是同一个病）：
+    # wheel.log 只在事件时写，一次历史 ERROR 会一直红下去 —— 2026-11-24 实测：12:21 那版脚本
+    # 的 `A_ProcessID` 未定义报错留在日志里，12:22 修好重启后 verify 仍然红，而当时抽屉一切正常。
+    # 改成按轮次判：抽屉每次启动写一行 `startup: items=`，只看**最后一次启动之后**的 ERROR。
+    # 没找到 startup 行（日志刚轮转 / 刚装）才退回按全窗口判。
+    $lastStart = -1
+    for ($i = 0; $i -lt $wl.Count; $i++) { if ($wl[$i] -match 'startup: items=') { $lastStart = $i } }
+    $scope = '末 400 行'
+    if ($lastStart -ge 0) {
+        $scope = "本次启动之后（从第 $($lastStart + 1) 行起）"
+        $tail = @()
+        if ($lastStart -lt ($wl.Count - 1)) { $tail = @($wl[($lastStart + 1)..($wl.Count - 1)]) }
+        $errs = @($tail | Where-Object { $_ -match 'ERROR' })
+    } else {
+        $errs = @($wl | Where-Object { $_ -match 'ERROR' })
+    }
+    if ($errs.Count -eq 0) { Ok ("wheel.log $scope 无 ERROR") } else { Bad ("wheel.log $scope 有 $($errs.Count) 条 ERROR，末条：" + $errs[-1]) }
     if (@($wl | Where-Object { $_ -match 'rawinput: register=1' }).Count -ge 1) { Ok "滚轮 Raw Input 已注册" } else { Info "wheel.log 里没看到 rawinput: register=1" }
 } else { Bad "wheel.log 不存在" }
 
 $sal = Join-Path $InstallDir 'start-all.log'
 if (Test-Path $sal) {
-    $sl = @(Get-Content $sal -Tail 12 -Encoding utf8)
-    if (@($sl | Where-Object { $_ -match 'STILL DOWN' }).Count -ge 1) { Bad "start-all.log 出现 STILL DOWN（有东西没拉起来）" } else { Ok "start-all.log 无 STILL DOWN" }
-    if (@($sl | Where-Object { $_ -match 'done$' }).Count -ge 1) { Ok "启动链路最近一轮走到 done" } else { Info "start-all.log 最近没有 done" }
+    # 「末尾 N 行里出现过 STILL DOWN 就失败」是假红制造机：一轮启动只写 4~6 行，末 12 行
+    # 里能同时躺着两轮多，一次失败会连着红好几轮。历史上有两条（11-05 21:47、11-14 0:38），
+    # 之后几十轮全是 done —— 按老写法只要它还留在窗口里就一直报。与 RES-008 同一套判据：
+    # 按 "start: appDir=" 切轮次，只看最近一轮能判的：
+    #   有 done              → 成功，再确认这一轮没有 STILL DOWN
+    #   没 done 且 ≤120s     → 这一轮还在跑，跳过
+    #   没 done 且 >120s     → 卡住（11-05 那次 start-all.vbs 漏 Dim 就是这个形状）
+    $sl = @(Get-Content $sal -Tail 300 -Encoding utf8)
+    $rounds = @(); $cur = $null
+    foreach ($l in $sl) {
+        if ($l -match 'start:\s*appDir=') { if ($cur) { $rounds += , @($cur) }; $cur = @($l) }
+        elseif ($cur) { $cur += $l }
+    }
+    if ($cur) { $rounds += , @($cur) }
+    if ($rounds.Count -eq 0) {
+        Info "start-all.log 里没有轮次标记（start: appDir=），无从判断启动链"
+    } else {
+        $verdict = $null
+        for ($i = $rounds.Count - 1; $i -ge 0; $i--) {
+            $r = @($rounds[$i])
+            $ageSec = 999999.0
+            if ($r[0] -match '^(\d{4}-\d{1,2}-\d{1,2}\s+\d{1,2}:\d{2}:\d{2})') {
+                # 小时不补零（11-14 那轮写的是 0:38:35），格式串用单字符 M/H
+                try { $ageSec = ((Get-Date) - [datetime]::ParseExact($matches[1], 'yyyy-M-d H:mm:ss', $null)).TotalSeconds } catch { $ageSec = 999999.0 }
+            }
+            $hasDone = [bool]($r -match 'done\s*$')
+            if (-not $hasDone -and $i -eq ($rounds.Count - 1) -and $ageSec -le 120) { continue }
+            $verdict = $r
+            break
+        }
+        if (-not $verdict) {
+            Info "启动链路最近一轮还在跑（≤120 秒未到 done，本轮不下结论）"
+        } else {
+            $down = @($verdict -match 'STILL DOWN')
+            if ($down.Count -gt 0) {
+                Bad ("启动链路最近一轮有 STILL DOWN：" + $down[-1])
+            } elseif (-not [bool]($verdict -match 'done\s*$')) {
+                Bad ("启动链路最近一轮卡住了（没走到 done，wscript 可能弹着模态框）：" + $verdict[-1])
+            } else {
+                Ok ("启动链路最近一轮走到 done，无 STILL DOWN（本轮 " + $verdict.Count + " 行 / 窗口内 " + $rounds.Count + " 轮）")
+            }
+        }
+    }
 } else { Info "start-all.log 不存在（还没通过计划任务启动过）" }
 
 $awl = Join-Path $InstallDir 'agent-watch.log'

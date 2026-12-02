@@ -586,3 +586,281 @@ Test-Case CON-020 '契约' 'DockAdd 单写者：AHK 只发 op=add，不再直写
     if (-not $gb.Contains('i=(-?\d+)(?:&|$)')) { throw 'op=del 的整数 i 没有锚定行尾：图标名 i=9831016285b4.png 会被当 Int32 溢出，整条 add 返回 {"ok":false}' }
     'DockAdd 单写者：AHK 发 op=add，代理查重 / 限 6 / 原子落盘'
 } -Hint 'P2（2026-11-11）：AHK FileAppend 与代理 tmp+Move 并发时，代理会把刚追加的那条覆盖掉'
+
+Test-Case CON-021 '契约' '组件契约表与路由表对齐' medium {
+    # drawer\components.md 是三份组件之间的对外契约表。加接口时只改代码、不看它，
+    # 这张表就会静默漂 —— 2026-11-20 实测它缺 /log.js /reload.gif /dbg.gif /iconbuild.gif
+    # /icons.gif 五条，还写着「抽屉出站 /scroll.gif?d=」（抽屉根本不发，它直接追加 scroll.dat）。
+    # 排障时照着它查「谁调这条接口」会查不到，所以把这张表也钉住（与 CON-004 同级，管的是另一份文档）。
+    $t = Contract-RouteTable
+    $doc = Read-Raw (Join-Path (Get-DshRoot) 'drawer\components.md')
+    $m = [regex]::Match($doc, '\*\*路由\*\*：(.+?)(?:<br>|\r?\n)')
+    if (-not $m.Success) { throw 'components.md 里找不到「**路由**：…」那一行（契约表的锚点被改了）' }
+    $line = $m.Groups[1].Value
+
+    $known = @($t.Routes | ForEach-Object { $_.TrimEnd('*') } | Sort-Object -Unique)
+    $docSet = @()
+    foreach ($mm in [regex]::Matches($line, '/[a-z]+\.(?:gif|js)|/state\b|/icon/')) { $docSet += $mm.Value }
+    $docSet = @($docSet | Sort-Object -Unique)
+
+    $undoc = @($known | Where-Object { $docSet -notcontains $_ })
+    $dead = @($docSet | Where-Object { $known -notcontains $_ })
+
+    if ($undoc.Count -gt 0 -or $dead.Count -gt 0) {
+        $msg = @()
+        if ($undoc.Count -gt 0) { $msg += ('契约表漏了 ' + $undoc.Count + ' 条：' + ($undoc -join '、')) }
+        if ($dead.Count -gt 0) { $msg += ('契约表写了路由表里没有的：' + ($dead -join '、')) }
+        throw (($msg -join '；') + ' —— 现在共 ' + $known.Count + ' 条路由')
+    }
+    ('组件契约表与路由表一致（' + $known.Count + ' 条）')
+} -Hint '加路由 = $script:ROUTES 一行 + components.md 路由行 + 项目地图 §3 + 测试；三处缺一处就会漂'
+
+Test-Case CON-022 '契约' 'summon 命令表四处对齐（代码 / 契约表 / 速查表 / 数据文件）' medium {
+    # summon.cmd 是抽屉唯一的「文件召唤」入口（不依赖键鼠钩子）。同一批命令写在四个地方：
+    #   ① drawer\DesktopPage.ahk 的 $SUMMON_CMDS —— 真相
+    #   ② drawer\components.md 的「**文件命令**：」那半句
+    #   ③ 项目地图 §6.1 的故障速查表
+    #   ④ 项目地图 §5 的 `summon.cmd` 数据文件行
+    # 2026-11-21 实测 ④ 少了 rescan / rollback / snaptest 三条（11-14 才加的快照回滚与重扫），
+    # 照着 §5 排障的人会以为抽屉没有这两个入口。CON-021 只管「路由」那一行，这里管命令表。
+    $ahk = Read-Raw (Join-Path (Get-DshRoot) 'drawer\DesktopPage.ahk')
+    $mapM = [regex]::Match($ahk, '(?s)global\s+SUMMON_CMDS\s*:=\s*Map\((.*?)\r?\n\)')
+    if (-not $mapM.Success) { throw 'DesktopPage.ahk 里找不到 $SUMMON_CMDS 表（锚点被改了）' }
+    $cmds = @()
+    $fns = @()
+    foreach ($m in [regex]::Matches($mapM.Groups[1].Value, '"([^"]+)"\s*,\s*\{\s*fn:\s*([A-Za-z0-9_]+)')) {
+        $cmds += $m.Groups[1].Value
+        $fns += $m.Groups[2].Value
+    }
+    $cmds = @($cmds | Sort-Object -Unique)
+    if ($cmds.Count -lt 3) { throw ('$SUMMON_CMDS 只解析出 ' + $cmds.Count + ' 条命令，解析规则和代码对不上了') }
+
+    # 每个命令的处理函数必须真的存在（改名或删函数后，表里那条就成了死引用）
+    $deadFn = @($fns | Sort-Object -Unique | Where-Object { $ahk -notmatch ('(?m)^[ \t]*' + [regex]::Escape($_) + '[ \t]*\(') })
+    if ($deadFn.Count -gt 0) { throw ('$SUMMON_CMDS 指向了不存在的函数：' + ($deadFn -join '、')) }
+
+    # 文档里一条命令可能写成 `foldertest=<路径>` / `log=<N>`，比对前把 <> 占位值抹掉
+    function script:Resolve-SummonToken([string]$t) {
+        $t = $t.Trim().Trim('`').Trim()
+        $t = $t -replace '=<[^>]*>\s*$', '='
+        return $t
+    }
+    function script:Split-SummonTokens([string]$s) {
+        $o = @()
+        foreach ($p in ($s -split '/')) {
+            $x = Resolve-SummonToken $p
+            if ($x -and $x -match '^[a-z]') { $o += $x }
+        }
+        return @($o | Sort-Object -Unique)
+    }
+
+    $msg = @()
+
+    $doc = Read-Raw (Join-Path (Get-DshRoot) 'drawer\components.md')
+    $dm = [regex]::Match($doc, '\*\*文件命令\*\*：.+?（(.+?)，表在')
+    if (-not $dm.Success) { throw 'components.md 里找不到「**文件命令**：…（…，表在 `SUMMON_CMDS`）」那句（锚点被改了）' }
+    $docCmds = Split-SummonTokens $dm.Groups[1].Value
+
+    $map = Read-Raw (Join-Path (Get-DshRoot) 'docs\项目地图.md')
+    $s61 = [regex]::Match($map, '(?s)### 6\.1.*?(?=\r?\n### 6\.2)')
+    if (-not $s61.Success) { throw '项目地图 里找不到 §6.1 那段（锚点被改了）' }
+    $quick = @()
+    foreach ($row in [regex]::Matches($s61.Value, '(?m)^\|[ \t]*([^|\r\n]+?)[ \t]*\|')) {
+        $cell = $row.Groups[1].Value
+        if ($cell -match '^内容$' -or $cell -match '^-+$') { continue }
+        $quick += Split-SummonTokens $cell
+    }
+    $quick = @($quick | Sort-Object -Unique)
+
+    foreach ($pair in @(@{ Name = 'components.md 的文件命令'; Set = $docCmds }, @{ Name = '项目地图 §6.1 速查表'; Set = $quick })) {
+        $miss = @($cmds | Where-Object { $pair.Set -notcontains $_ })
+        $extra = @($pair.Set | Where-Object { $cmds -notcontains $_ })
+        if ($miss.Count -gt 0) { $msg += ($pair.Name + ' 漏了 ' + $miss.Count + ' 条：' + ($miss -join '、')) }
+        if ($extra.Count -gt 0) { $msg += ($pair.Name + ' 写了表里没有的：' + ($extra -join '、')) }
+    }
+
+    # §5 那一列允许写 `<路径>` 占位、也允许 `edge=0|1` 合并写法，所以只要求命令名被提到
+    $s5 = [regex]::Match($map, '(?m)^\|[ \t]*`summon\.cmd`[ \t]*\|.*$')
+    if (-not $s5.Success) { throw '项目地图 §5 里找不到 `summon.cmd` 那一行' }
+    $bare = @($cmds | ForEach-Object { ($_ -replace '=.*$', '') } | Sort-Object -Unique)
+    $miss5 = @($bare | Where-Object { $s5.Value -notmatch [regex]::Escape($_) })
+    if ($miss5.Count -gt 0) { $msg += ('项目地图 §5 的 summon.cmd 行没提到：' + ($miss5 -join '、')) }
+
+    if ($msg.Count -gt 0) { throw (($msg -join '；') + ' —— 真相现在共 ' + $cmds.Count + ' 条命令') }
+    ('summon 命令表四处一致（' + $cmds.Count + ' 条，处理函数都在）')
+} -Hint '加 summon 命令 = $SUMMON_CMDS 一行 + Summon_CmdXxx 函数 + components.md 文件命令 + 项目地图 §5 与 §6.1'
+Test-Case CON-023 '契约' 'summon 前缀命令：prefix 字段与 SummonTick 匹配逻辑一致' medium {
+    # $SUMMON_CMDS 里每条命令都带 prefix 字段，它决定这条命令怎么被匹配：
+    #   prefix: false → 只走精确匹配（SUMMON_CMDS.Has(cmd)），写的时候必须一字不差
+    #   prefix: true  → 精确匹配落空后再走前缀匹配，log=200 里的 200 就是参数
+    # 这个字段此前没有任何判据盯着。把它从 true 改成 false，log=200 立刻永久不可达
+    # （Has('log=200') 落空、前缀分支又被 if !e.prefix 跳过），而 SummonTick 对未知命令
+    # 是静默忽略、日志干净 —— 表现成「写了 summon.cmd 没反应」，跟文件通道坏了长得一样。
+    $ahk = Read-Raw (Join-Path (Get-DshRoot) 'drawer\DesktopPage.ahk')
+    $mapM = [regex]::Match($ahk, '(?s)global\s+SUMMON_CMDS\s*:=\s*Map\((.*?)\r?\n\)')
+    if (-not $mapM.Success) { throw 'DesktopPage.ahk 里找不到 $SUMMON_CMDS 表（锚点被改了）' }
+    $body = $mapM.Groups[1].Value
+
+    # 条目总数用「"名字", {」计：解析结果必须一条不少（格式一变宁可报错，不要静默少数）
+    $declared = ([regex]::Matches($body, '"[^"]+"\s*,\s*\{')).Count
+    $rows = @()
+    foreach ($m in [regex]::Matches($body, '"([^"]+)"\s*,\s*\{\s*fn:\s*([A-Za-z0-9_]+)\s*,\s*prefix:\s*(true|false)')) {
+        $rows += [pscustomobject]@{ Name = $m.Groups[1].Value; Fn = $m.Groups[2].Value; Prefix = ($m.Groups[3].Value -eq 'true') }
+    }
+    if ($rows.Count -eq 0) { throw '$SUMMON_CMDS 一条都没解析出来（解析规则和代码对不上了）' }
+    if ($rows.Count -ne $declared) { throw ('$SUMMON_CMDS 有 ' + $declared + ' 条，只解析出 ' + $rows.Count + ' 条 —— 有条目缺 fn 或 prefix 字段，那条命令会静默走不到') }
+
+    $msg = @()
+
+    # ---- ① 静态形状：SummonTick 必须仍是「先精确、再只对 prefix 走前缀」----
+    $st = [regex]::Match($ahk, '(?ms)^SummonTick\(\)\s*\{(.*?)^\}')
+    if (-not $st.Success) { throw 'DesktopPage.ahk 里找不到 SummonTick() 函数体（锚点被改了）' }
+    $stBody = $st.Groups[1].Value
+    $iExact = $stBody.IndexOf('SUMMON_CMDS.Has(cmd)')
+    $iLoop = $stBody.IndexOf('for name, e in SUMMON_CMDS')
+    if ($iExact -lt 0) { $msg += 'SummonTick 里没有精确匹配分支（SUMMON_CMDS.Has(cmd)）—— 无参命令会全落到前缀匹配上' }
+    if ($iLoop -lt 0) { $msg += 'SummonTick 里没有 for name, e in SUMMON_CMDS 前缀匹配循环' }
+    if ($iExact -ge 0 -and $iLoop -ge 0 -and $iExact -gt $iLoop) { $msg += 'SummonTick 的前缀循环跑在精确匹配前面 —— 短命令会抢走长命令（log= 抢 log=200）' }
+    if ($stBody -notmatch '(?m)^\s*if\s*!\s*e\.prefix\s*$') { $msg += 'SummonTick 的前缀循环不再过滤 e.prefix —— 所有命令都变前缀匹配（diagx 也会触发 diag）' }
+    elseif ($stBody -notmatch '(?m)^\s*if\s*!\s*e\.prefix\s*\r?\n\s*continue\s*$') { $msg += 'SummonTick 的 if !e.prefix 后面没有紧接 continue，前缀循环会继续往下走' }
+    if ($stBody -notmatch 'SubStr\(cmd,\s*1,\s*StrLen\(name\)\)\s*=\s*name') { $msg += 'SummonTick 的前缀比较不再是 SubStr(cmd, 1, StrLen(name)) = name' }
+    if ($stBody -notmatch 'SubStr\(cmd,\s*StrLen\(name\)\s*\+\s*1\)') { $msg += 'SummonTick 取参数不再是 SubStr(cmd, StrLen(name) + 1)' }
+
+    # ---- ② 表自洽：prefix 的取值必须与名字写法对得上 ----
+    foreach ($r in $rows) {
+        if ($r.Prefix -and -not $r.Name.EndsWith('=')) {
+            $msg += ('"' + $r.Name + '" 标了 prefix: true 却不以 = 结尾 —— 任何以它开头的输入都会被吞掉')
+        }
+        if (-not $r.Prefix -and $r.Name.EndsWith('=')) {
+            $msg += ('"' + $r.Name + '" 带 = 却是 prefix: false —— 参数永远进不来，只有一字不差写 "' + $r.Name + '" 才命中')
+        }
+    }
+    for ($i = 0; $i -lt $rows.Count; $i++) {
+        for ($j = 0; $j -lt $rows.Count; $j++) {
+            if ($i -eq $j) { continue }
+            if ($rows[$i].Name.Length -lt $rows[$j].Name.Length -and $rows[$j].Name.StartsWith($rows[$i].Name)) {
+                $msg += ('"' + $rows[$i].Name + '" 是 "' + $rows[$j].Name + '" 的前缀 —— 结果依赖声明顺序，改成后者先声明就会抢走前者')
+            }
+        }
+    }
+
+    # ---- ③ 可达性模拟：按 SummonTick 的真实顺序跑一遍，每条命令的样本必须命中自己 ----
+    function script:Resolve-SummonCmd([string]$cmd, $table) {
+        foreach ($e in $table) { if ($e.Name -eq $cmd) { return $e } }      # 精确（Map 键查找）
+        foreach ($e in $table) {                                            # 前缀（只对 prefix:true）
+            if (-not $e.Prefix) { continue }
+            if ($cmd.StartsWith($e.Name)) { return $e }
+        }
+        return $null
+    }
+    foreach ($r in $rows) {
+        $sample = if ($r.Prefix) { $r.Name + 'SAMPLE' } else { $r.Name }
+        $hit = Resolve-SummonCmd $sample $rows
+        if (-not $hit) { $msg += ('"' + $sample + '" 一条路径都命中不了（这条命令实际不可用）') }
+        elseif ($hit.Name -ne $r.Name) { $msg += ('"' + $sample + '" 命中的是 "' + $hit.Name + '" 而不是 "' + $r.Name + '"') }
+    }
+
+    $nPrefix = @($rows | Where-Object { $_.Prefix }).Count
+    if ($msg.Count -gt 0) { throw (($msg -join '；') + ' —— 表里共 ' + $rows.Count + ' 条（prefix:true ' + $nPrefix + ' 条）') }
+    ('前缀语义一致（' + $rows.Count + ' 条命令：prefix:true ' + $nPrefix + ' 条，每条都能唯一命中自己）')
+} -Hint '带参命令写成 "xxx=" + prefix: true；无参命令写成 "xxx" + prefix: false。改 prefix 前先想清楚 SummonTick 是先精确、再只对 prefix 走前缀'
+
+Test-Case CON-024 '契约' '架构图自检：结构完整、整体图路由一条不漏、点名的文件真实存在' low {
+    # 三张架构图在仓库外（E:\DSHWORK\pkg\），没有版本控制，画坏了没人看得到：
+    # 2026-11-26 就发现整体图的文件 IPC 表里有一处 </tr 少了结尾的 > —— 浏览器能容忍，
+    # 肉眼看不出，但那一行之后整张表的结构都是错的（是靠手算 tr 开闭才发现的）。
+    # 每次重画后都要人工做的那几步自检，写成可重复的判据：
+    #   ①文件在、以 </html> 结尾、标签开闭相等、没有半截闭合标签
+    #   ②整体图必须把 $script:ROUTES 一条不漏地画进去、也不许多画（token 集合相等，不是子串出现过）
+    #   ③图里出现的路由不许是幻影（代码里没有的路由，照着图排障会查不到）
+    #   ④图里点名的 .ps1/.ahk/.vbs 必须真实存在于仓库
+    #   ⑤角标带 commit 短哈希与日期（「依据哪一版画的」是这三张图唯一的溯源信息）
+    # 目录不在就 skip：架构图只在本机发布包目录，别的机器上跑这条没有意义。
+    $pkg = 'E:\DSHWORK\pkg'
+    if ($env:DSH_PKG) { $pkg = $env:DSH_PKG }
+    if (-not (Test-Path -LiteralPath $pkg)) {
+        return @{ Status = 'skip'; Detail = ('本机没有发布包目录 ' + $pkg + '（架构图不在仓库里，只有本机有）') }
+    }
+
+    $root = Get-DshRoot
+    $rt = Contract-RouteTable
+    $knownRoutes = @()
+    foreach ($r in $rt.Routes) {
+        if ($r.EndsWith('*')) { $knownRoutes += $r.TrimEnd('*') } else { $knownRoutes += $r }
+    }
+    if ($knownRoutes.Count -lt 20) { throw ('从 dsh-agent.ps1 只解析出 ' + $knownRoutes.Count + ' 条路由，路由表结构可能被改了') }
+
+    # 仓库里真实存在的文件名（架构图里唯一允许点名的范围）
+    $knownFiles = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($f in (Get-ChildItem -LiteralPath $root -Recurse -File -ErrorAction SilentlyContinue)) {
+        if ($f.FullName -match '\\\.git\\') { continue }
+        [void]$knownFiles.Add($f.Name)
+    }
+
+    # 带 .gif/.js 尾巴的路由能单独成 token，按集合比；不带尾巴的（/state、/icon/ 前缀）只能按子串判
+    $tokenRoutes = @($knownRoutes | Where-Object { $_ -match '\.(?:gif|js)$' })
+    $plainRoutes = @($knownRoutes | Where-Object { $_ -notmatch '\.(?:gif|js)$' })
+    $maps = @(
+        @{ Name = '整体'; File = '大肥鱼-整体架构图.html';       AllRoutes = $true }
+        @{ Name = '桌面'; File = '大肥鱼-桌面系统-架构图.html';   AllRoutes = $false }
+        @{ Name = '抽屉'; File = '大肥鱼-抽屉系统-架构图.html';   AllRoutes = $false }
+    )
+    # 源码示例里的占位路由（桌面图把信标写成 new Image().src = '…/xxx.gif?…'）
+    $placeholders = @('/xxx.gif')
+    $tags = @('div', 'section', 'table', 'svg', 'tr', 'td', 'g')
+    $msg = @()
+    $nFiles = 0
+    $nRoutes = 0
+
+    foreach ($m in $maps) {
+        $p = Join-Path $pkg $m.File
+        if (-not (Test-Path -LiteralPath $p)) { $msg += ($m.Name + '图缺失：' + $m.File); continue }
+        $t = Read-Raw $p
+
+        if (-not $t.TrimEnd().EndsWith('</html>')) { $msg += ($m.Name + '图没有正常结束（末尾不是 </html>，可能被截断）') }
+        foreach ($tag in $tags) {
+            $o = ([regex]::Matches($t, '<' + $tag + '[\s>]')).Count
+            $c = ([regex]::Matches($t, '</' + $tag + '\s*>')).Count
+            if ($o -ne $c) { $msg += ($m.Name + '图 <' + $tag + '> 开闭不相等（' + $o + ' 开 / ' + $c + ' 闭）') }
+        }
+        $broken = [regex]::Matches($t, '</(div|section|table|svg|tr|td|g)(?![^<>]*>)')
+        if ($broken.Count -gt 0) { $msg += ($m.Name + '图有 ' + $broken.Count + ' 处半截闭合标签（' + $broken[0].Value + '… 少了 >）') }
+
+        # 路由：画进来的每条都必须在代码里（否则是幻影），整体图还必须一条不漏
+        $drawn = @()
+        foreach ($mm in [regex]::Matches($t, '(?<![A-Za-z0-9_.\-])/[A-Za-z0-9_\-]+\.(?:gif|js)')) { $drawn += $mm.Value }
+        $drawn = @($drawn | Sort-Object -Unique)
+        $phantom = @($drawn | Where-Object { $placeholders -notcontains $_ -and $knownRoutes -notcontains $_ })
+        if ($phantom.Count -gt 0) { $msg += ($m.Name + '图里有代码中不存在的路由：' + ($phantom -join '、')) }
+        $nRoutes += $drawn.Count
+        if ($m.AllRoutes) {
+            # 2026-11-28：从「子串出现过」改成「token 集合相等」。子串判据两头漏：
+            # ①同族前缀互相顶替 —— 图上写了 /state.js，/state 这条就永远算「有」，少画也看不出来；
+            # ②只查「漏」不查「多」—— 多画一条不存在的通道不报，照着图排障会去查一个假接口。
+            # 现在：带尾巴的路由要求「画到的集合 == 路由表里带尾巴的集合」（多画由上面的幻影判据报）。
+            $missing = @($tokenRoutes | Where-Object { $drawn -notcontains $_ })
+            if ($missing.Count -gt 0) { $msg += ($m.Name + '图漏了 ' + $missing.Count + ' 条路由：' + ($missing -join '、')) }
+            $missPlain = @($plainRoutes | Where-Object { $t -notmatch [regex]::Escape($_) })
+            if ($missPlain.Count -gt 0) { $msg += ($m.Name + '图没提到：' + ($missPlain -join '、')) }
+        }
+
+        # 点名的文件必须真实存在（图里写了个不存在的文件，改代码的人会去找不到）
+        $bad = @()
+        foreach ($mm in [regex]::Matches($t, '[A-Za-z0-9_.\-]+\.(?:ps1|ahk|vbs)')) {
+            $n = $mm.Value
+            if (-not $knownFiles.Contains($n)) { if ($bad -notcontains $n) { $bad += $n } }
+        }
+        if ($bad.Count -gt 0) { $msg += ($m.Name + '图里点了仓库中不存在的文件：' + ($bad -join '、')) }
+        $nFiles += ([regex]::Matches($t, '[A-Za-z0-9_.\-]+\.(?:ps1|ahk|vbs)')).Count
+
+        # 角标：依据哪个 commit、哪天画的
+        if ($t -notmatch 'class="foot"') { $msg += ($m.Name + '图没有页脚（改动落点那条）') }
+        if ($t -notmatch '依据\s*dev\s*分支\s*<code>[0-9a-f]{7,40}</code>') { $msg += ($m.Name + '图的角标没有「依据 dev 分支 <code>哈希</code>」') }
+        if ($t -notmatch '20\d\d-\d\d-\d\d') { $msg += ($m.Name + '图的角标没有生成日期') }
+    }
+
+    if ($msg.Count -gt 0) { throw ($msg -join '；') }
+    ('三张结构完整（结尾 / 标签开闭 / 无半截闭合）+ 整体图 ' + $tokenRoutes.Count + ' 条带尾巴路由集合相等（另有 ' +
+        $plainRoutes.Count + ' 条按子串判）+ 图内 ' + $nFiles + ' 处文件名真实存在 + 角标齐全（共画到 ' +
+        $nRoutes + ' 处路由引用）')
+} -Hint '重画架构图后跑这条；红了先改图，不要改代码去迁就图（目录可用 DSH_PKG 覆盖）'

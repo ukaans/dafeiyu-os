@@ -132,6 +132,7 @@ Test-Case STA-005 '静态' '源工程与运行时副本一致' high {
     $inst = Get-DshInstall
     if (-not (Test-Path -LiteralPath $inst)) { return @{ Status = 'skip'; Detail = '运行时目录不存在（还没安装）' } }
     $diff = @()
+    $newer = 0; $stale = 0
     foreach ($n in (Static-DeployedFiles)) {
         $s = Join-Path (Join-Path $root 'drawer') $n
         $d = Join-Path $inst $n
@@ -139,23 +140,43 @@ Test-Case STA-005 '静态' '源工程与运行时副本一致' high {
         if (-not (Test-Path -LiteralPath $d)) { $diff += ($n + '(运行时缺失)'); continue }
         $hs = Static-Sha $s; $hd = Static-Sha $d
         if ($hs -ne $hd) {
-            $ls = (Get-Item -LiteralPath $s).Length
-            $ld = (Get-Item -LiteralPath $d).Length
-            $t = (Get-Item -LiteralPath $s).LastWriteTime.ToString('MM-dd HH:mm')
+            $fs = Get-Item -LiteralPath $s
+            $fd = Get-Item -LiteralPath $d
+            $ls = $fs.Length
+            $ld = $fd.Length
+            $t = $fs.LastWriteTime.ToString('MM-dd HH:mm')
+            # 方向比"不一致"本身更要紧（2026-11-17 的教训）：运行时那份可能比仓库**新**，
+            # 因为功能是先在本机运行目录里改出来的（游戏守卫补丁就是这么来的）。
+            # 老 hint 一律说"把改动拷到运行时"，照着做会把运行中的补丁整段删掉，而且不报错。
+            $dirTag = ''
+            if ($fd.LastWriteTime -gt $fs.LastWriteTime.AddSeconds(2)) {
+                $dirTag = '，运行时较新 ' + $fd.LastWriteTime.ToString('MM-dd HH:mm')
+                $newer += 1
+            } elseif ($fs.LastWriteTime -gt $fd.LastWriteTime.AddSeconds(2)) {
+                $dirTag = '，源码较新 ' + $t
+                $stale += 1
+            }
             # 只差 BOM 的情况单独标出来：扣掉 BOM 后字节一致 → 部署漏了但逻辑没变，
             # 排障优先级低于"代码真不一样"
             if ((Static-ShaNoBom $s) -eq (Static-ShaNoBom $d)) {
-                $diff += ("$n(仅 BOM 差异：源码 ${ls}B/$t vs 运行时 ${ld}B)")
+                $diff += ("$n(仅 BOM 差异：源码 ${ls}B/$t vs 运行时 ${ld}B$dirTag)")
             } else {
-                $diff += ("$n(内容不同：源码 ${ls}B/$t vs 运行时 ${ld}B)")
+                $diff += ("$n(内容不同：源码 ${ls}B/$t vs 运行时 ${ld}B$dirTag)")
             }
         }
     }
     if ($diff.Count -gt 0) {
-        throw ('未同步 ' + $diff.Count + ' 个：' + ($diff -join '、') + ' —— 现在跑的是旧代码')
+        $tail = ' —— 现在跑的不是仓库里这份代码'
+        if ($newer -gt 0) {
+            $tail += '；' + $newer + ' 个是「运行时较新」：先 diff 再决定方向，直接把源码盖过去会删掉运行目录里先改的功能'
+        }
+        if ($stale -gt 0) {
+            $tail += '；' + $stale + ' 个是「源码较新」：拷到 %LOCALAPPDATA%\DesktopPage 后重启'
+        }
+        throw ('未同步 ' + $diff.Count + ' 个：' + ($diff -join '、') + $tail)
     }
     '运行时副本与源码逐字节一致'
-} -Hint '把改动拷到 %LOCALAPPDATA%\DesktopPage 后重启；只改源工程等于没改'
+} -Hint '先 diff 判方向：运行时较新 → 以运行时为准入库（照「拷到运行时」做会删掉正在跑的补丁）；源码较新 → 拷到 %LOCALAPPDATA%\DesktopPage 后重启；只改源工程等于没改'
 
 Test-Case STA-006 '静态' '上游不可改文件基线' medium {
     $root = Get-DshRoot
@@ -501,3 +522,265 @@ Test-Case STA-021 '静态' '桥存活走互斥体、启动失败留痕' high {
     if ($wb.IndexOf('wheel-bridge" + _id + ".pid') -lt 0) { throw 'wheel-bridge 没有写 pid 文件（卡死时无法定位进程）' }
     '桥用互斥体判存活；启动失败有 stderr + boot 阶段留痕；卡死按 pid 文件 + 心跳处理'
 } -Hint '2026-11-13 事故：桥解析级死亡 35 小时无人知，ensure-all 每 2 分钟"正确地拉起一个必死的桥"'
+Test-Case STA-022 '静态' '游戏守卫在跑时不补抽屉（SessionGuard 热补丁已入库）' high {
+    $root = Get-DshRoot
+    $ens = [IO.File]::ReadAllText((Join-Path $root 'drawer\ensure-all.ps1'), [Text.Encoding]::UTF8)
+
+    # 判据一律「按大括号配对取整块」，不按字符窗口猜：注释里引用旧文案、相邻语句里出现同名字符串都不算数
+    function Get-Block([string]$text, [int]$startIdx) {
+        $open = $text.IndexOf('{', $startIdx)
+        if ($open -lt 0) { throw '找不到代码块起始的 {' }
+        $depth = 0
+        for ($i = $open; $i -lt $text.Length; $i++) {
+            $c = $text[$i]
+            if ($c -eq '{') { $depth++ }
+            elseif ($c -eq '}') { $depth--; if ($depth -eq 0) { return $text.Substring($open, $i - $open + 1) } }
+        }
+        throw '大括号不配对'
+    }
+
+    # ① 守卫标记的陈旧阈值必须是 120 秒（守卫崩了不许把抽屉永久锁死）
+    if ($ens -notmatch 'if\s*\(\s*\$guardAge\s+-lt\s+120\s*\)\s*\{\s*\$guardActive\s*=\s*\$true\s*\}') {
+        throw '守卫标记的陈旧判据不是「$guardAge -lt 120 → $guardActive = $true」：守卫死后抽屉会永久不被补起'
+    }
+
+    # ② 守卫分支里只许记日志；拉起抽屉的代码必须在它之后的 elseif 里
+    $act = $ens.IndexOf('if ($guardActive)')
+    if ($act -lt 0) { throw 'ensure-all 没有 $guardActive 分支（守卫在跑时仍会把 AutoHotkey 拉起来）' }
+    $blk = Get-Block $ens $act
+    if ($blk.IndexOf('game guard active, skipped') -lt 0) { throw '守卫活跃时没有记 skipped 日志' }
+    if ($blk.IndexOf('StartHidden') -ge 0) { throw '拉起抽屉的代码落在守卫分支里：守卫激活时照样会起 AutoHotkey' }
+    $rest = $ens.Substring($ens.IndexOf('{', $act) + $blk.Length)
+    if (-not ($rest -match '^\s*elseif\s*\(\s*-not\s*\(DrawerAlive\)\s*\)')) { throw '守卫分支之后没有紧跟 elseif (-not (DrawerAlive))：抽屉不再自愈' }
+
+    # ③ 守卫自愈整段必须在 Test-Path 之内（没装守卫的机器不许每轮空转）
+    $tp = $ens.IndexOf('if (Test-Path -LiteralPath $guardExe)')
+    if ($tp -lt 0) { throw 'ensure-all 没有守卫自愈段（守卫崩掉 / 睡眠假死后没人拉回来）' }
+    $blk2 = Get-Block $ens $tp
+    if ($blk2.IndexOf('guard-heartbeat.txt') -lt 0) { throw '守卫自愈没有按心跳判活（只判进程在不在，睡眠后就拉不回来）' }
+    if ($blk2 -notmatch '\$guardAge\s+-gt\s+60') { throw '守卫心跳的假死阈值不是 60 秒' }
+    if ($blk2.IndexOf('Stop-Process') -lt 0) { throw '守卫假死时没有先杀掉旧进程就重拉' }
+    if ($blk2.IndexOf('SessionGuard start FAILED') -lt 0) { throw '守卫重拉失败没有留痕' }
+
+    # ④ 行为：把 patch A 段取出来，用桩函数在沙箱里跑两种情形（不碰真实进程、不碰真实记号文件）
+    $mA = $ens.IndexOf('# >>> SessionGuard patch A >>>')
+    $mB = $ens.IndexOf('# <<< SessionGuard patch A <<<')
+    if ($mA -lt 0 -or $mB -le $mA) { throw '找不到 patch A 段（守卫判据被整段删了？）' }
+    $seg = $ens.Substring($mA, $mB - $mA)
+    $tmp = Join-Path $env:TEMP ('dsh_guard_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    [void](New-Item -ItemType Directory -Path $tmp -Force)
+    try {
+        $out = Join-Path $tmp 'calls.txt'
+        [IO.File]::WriteAllText((Join-Path $tmp 'stub.exe'), '')
+        [IO.File]::WriteAllText((Join-Path $tmp 'stub.ahk'), '')
+        $head = @'
+$appDir = '__SAND__'
+function Log([string]$m) { [IO.File]::AppendAllText('__OUT__', 'log:' + $m + "`n") }
+function DrawerAlive { return $false }
+function StartHidden([string]$exe, $a) { [IO.File]::AppendAllText('__OUT__', 'start' + "`n") }
+$ahkExe = Join-Path $appDir 'stub.exe'
+$ahkScript = Join-Path $appDir 'stub.ahk'
+'@ -replace '__SAND__', $tmp -replace '__OUT__', $out
+        $runner = [scriptblock]::Create($head + $seg)
+
+        # 情形一：守卫在跑（标记新鲜）→ 一次都不许启动，只记 skipped
+        [IO.File]::WriteAllText((Join-Path $tmp 'game-guard.on'), '')
+        & $runner
+        $c1 = [IO.File]::ReadAllText($out)
+        if ($c1 -match '(?m)^start$') { throw ('守卫标记新鲜时仍然启动了抽屉：' + $c1) }
+        if ($c1 -notmatch 'game guard active, skipped') { throw ('守卫活跃时没有记 skipped 日志：' + $c1) }
+
+        # 情形二：守卫已死（标记不在）→ 必须恰好补起一次
+        [IO.File]::Delete((Join-Path $tmp 'game-guard.on'))
+        [IO.File]::WriteAllText($out, '')
+        & $runner
+        $c2 = [IO.File]::ReadAllText($out)
+        if (([regex]::Matches($c2, '(?m)^start$')).Count -ne 1) { throw ('守卫不在时没有恰好补起一次抽屉：' + $c2) }
+    } finally {
+        try { [System.IO.Directory]::Delete($tmp, $true) } catch { }
+    }
+
+    '守卫新鲜时 0 次启动、只记 skipped；守卫不在时恰好补起 1 次；自愈按 60s 心跳判假死且在 Test-Path 闸内（静态 + 沙箱活体）'
+} -Hint '2026-11-15 13:32 写进运行目录的热补丁没进仓库；这段一旦丢了，玩游戏时 AutoHotkey 会被反作弊连坐（2026-11-17 入库并加锁）'
+
+Test-Case STA-023 '静态' '反查城市有第二家兜底（Nominatim 常年超时不再一票否决）' medium {
+    # 2026-12-01 实测：Nominatim 在本机连续 20+ 轮全是「操作超时」（12 秒打满、一次没成），
+    # 而 Get-CityFromLatLon 只有这一家 —— 「Windows 定位拿到坐标」这条最准的路**永久**换不出城市名，
+    # 每一轮都退回 IP 定位（11-14 实测 IP=香港 / 系统定位=广州，差一千多公里）；
+    # 日志还照样写 `via windows+nominatim`，看日志的人会以为系统定位生效了。
+    # 判据：两家按顺序兜底 + Nominatim 超时收敛 + src 诚实 + 函数级活体三形态。
+    $t = Read-Raw (Join-Path (Get-DshRoot) 'drawer\wxmon.ps1')
+    $grab = {
+        param($code, $fn)
+        $i = $code.IndexOf('function ' + $fn)
+        if ($i -lt 0) { return '' }
+        $j = $code.IndexOf("`nfunction ", $i + 1)
+        if ($j -lt 0) { $j = $code.Length }
+        return $code.Substring($i, $j - $i)
+    }
+    $nom = & $grab $t 'Get-CityFromNominatim'
+    $bdc = & $grab $t 'Get-CityFromBdc'
+    $both = & $grab $t 'Get-CityFromLatLon'
+    $rl = & $grab $t 'Resolve-Loc'
+    if (-not $nom) { throw '找不到 Get-CityFromNominatim' }
+    if (-not $bdc) { throw '找不到 Get-CityFromBdc（Nominatim 不通时就没有第二家，城市永远只能来自 IP）' }
+    if (-not $both) { throw '找不到 Get-CityFromLatLon' }
+    if (-not $rl) { throw '找不到 Resolve-Loc' }
+
+    # 1) 顺序：先 Nominatim 再 BigDataCloud（反了会退化成只到区/省）
+    $i1 = $both.IndexOf('Get-CityFromNominatim')
+    $i2 = $both.IndexOf('Get-CityFromBdc')
+    if ($i1 -lt 0 -or $i2 -lt 0 -or $i1 -gt $i2) { throw 'Get-CityFromLatLon 不是「Nominatim → BigDataCloud」的顺序' }
+
+    # 2) 两家都必须带超时；Nominatim 常年不通，超时得收敛（原来 12s 每轮白等）
+    if ($nom -notmatch 'TimeoutSec\s+(\d+)') { throw 'Nominatim 没带 -TimeoutSec' }
+    if ([int]$Matches[1] -gt 8) { throw ('Nominatim 超时 ' + $Matches[1] + 's 太长：它本机常年不通，每一轮都要白等这么久') }
+    if ($bdc -notmatch 'TimeoutSec\s+(\d+)') { throw 'BigDataCloud 没带 -TimeoutSec' }
+    if ($bdc -notmatch 'reverse-geocode-client') { throw '第二家不是 BigDataCloud 的反查接口' }
+    if ($bdc -notmatch 'localityLanguage') { throw '第二家没要求中文（面板会显示英文城市名）' }
+
+    # 3) src 必须诚实：不许再写死 'windows+nominatim'
+    if ($both -notmatch "src\s*=\s*'nominatim'") { throw 'Get-CityFromLatLon 没告诉调用方走的是哪一家' }
+    if ($both -notmatch "src\s*=\s*'bigdatacloud'") { throw 'Get-CityFromLatLon 没给 BigDataCloud 打 src' }
+    # 注释里提到旧写法是正常的（本轮就写在了注释里）—— 判据只看剥掉整行注释后的代码
+    $codeOnly = (($t -split '?
+') | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
+    if ($codeOnly -match "'windows\+nominatim'") { throw "src 又写死成 'windows+nominatim' 了（走 BigDataCloud 时日志会撒谎）" }
+    if ($rl -notmatch [regex]::Escape("'windows+' +")) { throw 'Resolve-Loc 没把 provider 拼进 src' }
+    if ($rl -notmatch [regex]::Escape('$r.src')) { throw 'Resolve-Loc 没引用 provider 字段' }
+
+    # 活体（函数级）：桩掉 Invoke-RestMethod，看它到底会不会换到第二家 ——
+    # 三个形态都是「文本全对、行为错」能躲过静态判据的地方。
+    $probe = {
+        param($fNom, $fBdc, $fBoth)
+        $calls = New-Object System.Collections.ArrayList
+        function Write-WxLog([string]$m) { }
+        function Invoke-RestMethod {
+            param($Uri, $TimeoutSec, $Headers)
+            [void]$calls.Add([string]$Uri)
+            if ([string]$Uri -match 'nominatim') { throw '操作超时。' }
+            if ([string]$Uri -match 'bigdatacloud') {
+                return [pscustomobject]@{ city = '广州市'; locality = '天河區'; principalSubdivision = '广东省' }
+            }
+            throw 'unexpected url'
+        }
+        . ([scriptblock]::Create($fNom))
+        . ([scriptblock]::Create($fBdc))
+        . ([scriptblock]::Create($fBoth))
+        # ① Nominatim 超时 → 必须换到第二家，且城市要剥掉「市」
+        $a = Get-CityFromLatLon 23.1994 113.3529
+        $callsA = @($calls)
+        # ② 两家都不通 → 必须是 $null（调用方靠它退回 IP），不许拿空串冒充成功
+        $calls.Clear()
+        function Invoke-RestMethod { param($Uri, $TimeoutSec, $Headers) [void]$calls.Add([string]$Uri); throw 'no route to host' }
+        $b = Get-CityFromLatLon 23.1994 113.3529
+        # ③ Nominatim 恢复 → 只许打第一家（第二家不许被顺带调用）
+        $calls.Clear()
+        function Invoke-RestMethod {
+            param($Uri, $TimeoutSec, $Headers)
+            [void]$calls.Add([string]$Uri)
+            if ([string]$Uri -match 'nominatim') {
+                return [pscustomobject]@{ display_name = '天河区, 广州市, 广东省, 中国'; address = [pscustomobject]@{ city = '广州市' } }
+            }
+            throw 'should not reach second provider'
+        }
+        $c = Get-CityFromLatLon 23.1994 113.3529
+        $callsC = @($calls)
+        [pscustomobject]@{ A = $a; CallsA = $callsA; B = $b; C = $c; CallsC = $callsC }
+    }
+    $r = & $probe $nom $bdc $both
+
+    if (-not $r.A) { throw 'Nominatim 超时时没有换到第二家（城市还是拿不到）' }
+    if ($r.A.city -ne '广州') { throw ('第二家没剥掉「市」字：' + $r.A.city) }
+    if ($r.A.src -ne 'bigdatacloud') { throw ('src 没指向第二家：' + $r.A.src) }
+    if (@($r.CallsA).Count -ne 2) { throw ('Nominatim 失败时应当恰好试两家（实际 ' + @($r.CallsA).Count + ' 次）') }
+    if ($r.C -and $r.C.city -ne '广州') { throw ('Nominatim 可用时没取到市名：' + $r.C.city) }
+    if ($r.C -and $r.C.src -ne 'nominatim') { throw ('第一家有结果时 src 应当是 nominatim：' + $r.C.src) }
+    if (@($r.CallsC).Count -ne 1) { throw ('第一家有结果时不该再打第二家（实际 ' + @($r.CallsC).Count + ' 次）') }
+    if ($null -ne $r.B) { throw '两家都不通时应当返回 $null（否则 Resolve-Loc 会把「空城市」当成功）' }
+
+    '两家按顺序兜底（Nominatim → BigDataCloud），超时收敛到 8s 内，src 诚实；三形态活体验过'
+} -Hint '症状：天气面板城市常年停在 IP 解析出来的那个，wxmon.log 每 15 分钟一行 reverse-geo(nominatim) failed。Nominatim 不通时它是唯一来源'
+
+Test-Case STA-024 '静态' '城市名不跟着语言抖（同一地点沿用旧名，真搬城市照旧跟随）' medium {
+    # 2026-12-01 夜里的现象：wxmon.log 里 22:31 `loc: 北京 -> Beijing via ipinfo.io`、
+    # 22:47 又 `loc: Beijing -> 北京 via windows+bigdatacloud` —— 位置一直没动，只是那一轮
+    # 系统定位 + 两家反查同时失手、退回 ipinfo.io 拿了英文名，15 分钟后中文源回来了又改回去。
+    # 面板是中文界面，地名在「北京 / Beijing」之间来回跳，看着像定位坏了。
+    # 判据：位置没变（经纬度各差 < 0.35°）就沿用旧名，坐标与 src 换成最新那份；
+    #      真换了城市必须采纳新值（稳定器只治「换名」，不许把「搬家」按住）。
+    $t = Read-Raw (Join-Path (Get-DshRoot) 'drawer\wxmon.ps1')
+    $grab = {
+        param($code, $fn)
+        $i = $code.IndexOf('function ' + $fn)
+        if ($i -lt 0) { return '' }
+        $j = $code.IndexOf("`nfunction ", $i + 1)
+        if ($j -lt 0) { $j = $code.Length }
+        return $code.Substring($i, $j - $i)
+    }
+    $same = & $grab $t 'Test-SamePlace'
+    $merge = & $grab $t 'Merge-StableCity'
+    if (-not $same) { throw '找不到 Test-SamePlace（没有「同一个地方」的判据，稳定器只能靠猜）' }
+    if (-not $merge) { throw '找不到 Merge-StableCity（城市名仍会中文/英文来回跳）' }
+
+    # 1) 两处都必须接线：启动那一次 + 每 15 分钟重解析那一次（只接一处等于没接）
+    if ($t -notmatch 'Merge-StableCity \$locPrev \$loc') { throw '启动路径没有接名称稳定器（重启后第一轮就会闪英文名）' }
+    if ($t -notmatch 'Merge-StableCity \$loc \$nl') { throw '每 15 分钟重解析那一轮没有接名称稳定器（那正是昨夜抖动发生的地方）' }
+    # 2) 启动路径必须先读缓存（名称记忆），否则「重启后闪英文名」这条路依旧开着
+    $iPrev = $t.IndexOf('$locPrev = Load-Loc')
+    $iRes = $t.IndexOf('$loc = Resolve-Loc')
+    if ($iPrev -lt 0) { throw '启动路径没有先读 wx-loc.json 当名称记忆' }
+    if ($iPrev -gt $iRes) { throw '名称记忆读得太晚（必须在 Resolve-Loc 之前才用得上）' }
+    # 3) 判据本身：经纬度两个方向都要比（只看纬度时，同纬度的两个城市会被当成一个）
+    if ($same -notmatch '\$dlat') { throw 'Test-SamePlace 没有比较纬度' }
+    if ($same -notmatch '\$dlon') { throw 'Test-SamePlace 没有比较经度' }
+    # 阈值要落在「几十公里」这个量级：太小 → 稳定器从不生效（英文名照样闪）；
+    # 太大 → 搬了城市也被按住（面板永远显示旧城市，比抖动更糟）
+    $thr = @([regex]::Matches($same, '\d+\.\d+') | ForEach-Object { [double]$_.Value })
+    if ($thr.Count -eq 0) { throw 'Test-SamePlace 没有阈值（没有阈值就是「永远算同一地点」，换城市也不动）' }
+    $thrMax = ($thr | Measure-Object -Maximum).Maximum
+    if ($thrMax -lt 0.05 -or $thrMax -gt 2) { throw ('Test-SamePlace 的阈值不在 0.05~2 度之间（' + $thrMax + '）：太大换城市也被按住，太小等于没有稳定器') }
+
+    # 活体（函数级）：两个函数取到临时作用域里跑四形态 —— 纯文本断言看不出「按住了坐标」这种错
+    $probe = {
+        param($fSame, $fMerge)
+        $logs = New-Object System.Collections.ArrayList
+        function Write-WxLog([string]$m) { [void]$logs.Add([string]$m) }
+        . ([scriptblock]::Create($fSame))
+        . ([scriptblock]::Create($fMerge))
+        $bj = @{ city = '北京'; lat = 39.8970209; lon = 116.4644713; src = 'windows+bigdatacloud' }
+        # ① 同一地点、英文名 → 沿用旧名，坐标/src 取新的，且恰好一行日志
+        $a = Merge-StableCity $bj @{ city = 'Beijing'; lat = 39.9075; lon = 116.3972; src = 'ipinfo.io' }
+        $logsA = @($logs); $logs.Clear()
+        # ② 真换城市（北京 → 上海，差 800 多公里）→ 必须换名，不许被「稳定」按住
+        $b = Merge-StableCity $bj @{ city = 'Shanghai'; lat = 31.2304; lon = 121.4737; src = 'ipinfo.io' }
+        $logsB = @($logs); $logs.Clear()
+        # ③ 名字相同 → 直接采纳新值（坐标更新），不该记 keep
+        $c = Merge-StableCity $bj @{ city = '北京'; lat = 39.9075; lon = 116.3972; src = 'ipinfo.io' }
+        $logsC = @($logs); $logs.Clear()
+        # ④ 首次解析（无旧值）/ 解析失败（新值为空）→ 原样返回，不许拿空名冒充
+        $d = Merge-StableCity $null @{ city = 'Guangzhou'; lat = 23.13; lon = 113.26; src = 'ipwho.is' }
+        $e = Merge-StableCity $bj $null
+        [pscustomobject]@{ A = $a; B = $b; C = $c; D = $d; E = $e; LogsA = $logsA; LogsB = $logsB; LogsC = $logsC }
+    }
+    $r = & $probe $same $merge
+
+    if (-not $r.A) { throw '同一地点换语言时返回了空值（调用方会退回 IP 定位）' }
+    if ($r.A.city -ne '北京') { throw ('同一地点被英文名覆盖了：' + $r.A.city) }
+    if ([math]::Abs([double]$r.A.lat - 39.9075) -gt 0.0001) { throw '稳定器把坐标也按住了（应当用最新那份：Windows 定位比 IP 准得多）' }
+    if ($r.A.src -ne 'ipinfo.io') { throw ('稳定器把 src 也按住了（应当如实反映这一轮走的哪一家）：' + $r.A.src) }
+    if (@($r.LogsA).Count -ne 1) { throw ('沿用旧名时应当恰好记一行（实际 ' + @($r.LogsA).Count + ' 行）') }
+    if ($r.LogsA[0] -notmatch 'keep') { throw '沿用旧名那行日志里没有 keep（事后分不清「没变」与「本轮拿的是同一个名字」）' }
+
+    if (-not $r.B) { throw '换城市时返回了空值' }
+    if ($r.B.city -ne 'Shanghai') { throw ('换城市被稳定器按住了：' + $r.B.city + '（稳定器只治「换名」，不许把「搬家」按住）') }
+    if (@($r.LogsB).Count -ne 0) { throw '换城市时不该记 keep（那说明判成了同一地点）' }
+
+    if ($r.C.city -ne '北京' -or [math]::Abs([double]$r.C.lat - 39.9075) -gt 0.0001) { throw '名字相同时没有采纳新坐标' }
+    if (@($r.LogsC).Count -ne 0) { throw '名字没变却记了日志（每 15 分钟一行噪音）' }
+
+    if (-not $r.D -or $r.D.city -ne 'Guangzhou') { throw '第一次解析（没有旧值）时没有原样返回' }
+    if ($null -ne $r.E) { throw '解析失败（新值为 $null）时应当返回 $null，调用方靠它保留旧值' }
+
+    '同一地点沿用旧名（坐标/src 照更新）、换城市照旧跟随、名字没变不记日志；四形态活体验过'
+} -Hint '症状：天气面板的城市名在「北京 / Beijing」之间来回跳，而位置根本没动。wxmon.log 里能看到 `loc: 北京 -> Beijing via ipinfo.io` 与反向那一行'
