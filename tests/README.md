@@ -101,6 +101,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1 -Intrusive
 | STA-022 | **游戏守卫在跑时不补抽屉**：`SessionGuard` 的 `game-guard.on` 新鲜（≤120s）时 `ensure-all` 只记 `skipped`；守卫分支之后必须接回 `elseif (-not (DrawerAlive))`（拉起抽屉的代码不许落在守卫分支里）；守卫自愈要有 `Test-Path` 闸、心跳 >60s 或进程不在才重拉且失败留痕 |
 | STA-023 | **反查城市有第二家兜底（Nominatim 常年超时不再一票否决）**：`Get-CityFromLatLon` 原来只调 `nominatim.openstreetmap.org`，而它在本机**一次都没成功过**（2026-12-01 实测连续 20+ 轮 12 秒打满「操作超时」）——「`GeoCoordinateWatcher` 出坐标 → 反查城市名」这条最准的路等于白拿，每轮退回 IP 定位（11-14 实测 IP=香港 / 系统定位=广州），而日志里 `via windows+nominatim` 是写死的，看不出实际走了哪一家。判据：①顺序 —— `Get-CityFromLatLon` 必须「Nominatim → BigDataCloud」；②两家都带超时，且 Nominatim 超时 ≤8s（它常年不通，12s 是每轮白等）；第二家必须是 BigDataCloud `reverse-geocode-client` 且要中文；③`src` 诚实 —— 函数返回 `@{city;src}`，`Resolve-Loc` 拼 `windows+nominatim` / `windows+bigdatacloud`，剥掉整行注释后全文不许再出现写死的 `'windows+nominatim'`；④函数级活体三形态（桩掉 `Invoke-RestMethod`）：Nominatim 超时 → 换第二家且剥「市」、恰好试两家；两家都不通 → 返回 `$null`（不许拿空串冒充成功）；第一家有结果 → 只打一家（2026-12-01） |
 | STA-024 | **城市名不跟着语言抖（同一地点沿用旧名，真搬城市照旧跟随）**：`Resolve-Loc` 每 15 分钟重解析，系统定位 + 两家反查同时失手的那一轮会退回 `ipinfo.io`（只给英文名），下一轮中文源回来又改回中文 —— 面板上的地名在「北京 / Beijing」之间来回跳（`wxmon.log` 12-01 22:31 / 22:47 各一次），同一地点两套坐标（差 6 km）还会让温度数值跟着抖。判据：①`Merge-StableCity` 必须接在**两处**（启动 + 每 15 分钟重解析，只接一处等于没接）；②启动路径必须先 `Load-Loc` 当名称记忆（`$locPrev` 在 `Resolve-Loc` 之前）；③`Test-SamePlace` 必须同时比较经纬度、阈值落在 0.05~2 度之间（太大 → 换城市也被按住，太小 → 等于没有稳定器）；④函数级活体四形态：同一地点换英文名 → 名字沿用旧的、坐标与 `src` 取新的、恰好一行 `keep` 日志；真换城市（北京→上海）→ 必须采纳新值且不记 `keep`；名字相同 → 采纳新坐标、不记日志；首次解析 / 解析失败 → 原样返回（2026-12-02） |
+| STA-025 | **Nominatim 连续失败要熔断**：`Get-CityFromNominatim` 每轮 6 秒 `-TimeoutSec`，而它在本机从 12-01 起**每一轮都失败**（`wxmon.log` 每 15 分钟一行 `reverse-geo(nominatim) failed: 操作超时`，一天约 96 行）—— 亏的是每轮白等 6 秒，还有把 `weather: fetch failed`（真正的信号）埋在成百行同款噪音里；城市不受影响，第二家 BigDataCloud 一直能接住。判据：①失败计数 + 跳过截止时间两个状态；②跳过判断必须在 `Invoke-RestMethod` **之前**（写在后面等于照旧白等）；③阈值 2~10 次、冷却 10~240 分钟；④拿到响应必须复位（网络恢复不用重启进程）；⑤函数级活体五形态：失败两次不熔断 / 第三次熔断并留痕 `N in a row … skip 60 min` / 熔断期内**零请求零日志** / 冷却到点只放一次探测 / 恢复后计数归零且日志退回普通一行（2026-12-03） |
 
 ### 20-contract · 契约一致性（24 条）
 | 编号 | 查什么 |
@@ -129,6 +130,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1 -Intrusive
 | CON-022 | **summon 命令表四处对齐**：`$SUMMON_CMDS`（真相）↔ `components.md` 的「**文件命令**」半句 ↔ `项目地图 §6.1` 速查表（这两处双向：漏了/多写都报）↔ `项目地图 §5` 的 `summon.cmd` 数据文件行（那一列允许 `<路径>` 占位，只要求命令名被提到）。另断言表里每个 `fn:` 都能在 `DesktopPage.ahk` 里找到同名函数定义（改名后留下死引用）。2026-11-21 实测 §5 少了 `rescan` / `rollback` / `snaptest` 三条（11-14 才加的快照回滚与重扫），照着它排障的人会以为抽屉没这两个入口 |
 | CON-023 | **summon 前缀命令：`prefix` 字段与 `SummonTick` 匹配逻辑一致**。三组断言：①静态形状 —— `SummonTick` 必须仍是「先精确（`SUMMON_CMDS.Has(cmd)`）再只对 `prefix:true` 走前缀」，`if !e.prefix` 后必须紧接 `continue`，前缀比较与取参仍是 `SubStr(cmd,1,StrLen(name))` / `SubStr(cmd,StrLen(name)+1)`；②表自洽 —— `prefix:true` 的名字必须以 `=` 结尾（否则任何以它开头的输入都被吞），`prefix:false` 的不许以 `=` 结尾（否则参数永远进不来），两两不许互为前缀（否则结果依赖声明顺序）；③可达性模拟 —— 按真实顺序跑一遍，12 条命令的样本必须各自唯一命中自己。2026-11-22 新增：这个字段此前没人盯，把 `log=` 改成 `prefix:false` 会让 `log=200` 永久不可达，而 `SummonTick` 对未知命令静默忽略、日志干净，表现成「写了 `summon.cmd` 没反应」 |
 | CON-024 | **架构图自检**：三张 HTML（`E:\DSHWORK\pkg\`，仓库外、无版本控制）必须①以 `</html>` 结尾、`div/section/table/svg/tr/td/g` 开闭相等、没有半截闭合标签（`</tr` 少个 `>` 浏览器能容忍、肉眼看不出来，2026-11-26 真踩过）；②整体图必须把 `$script:ROUTES` 里带 `.gif/.js` 尾巴的 23 条路由**一条不漏、也不许多画**（按 token 集合相等判，不按「子串出现过」—— 旧判据下图上写了 `/state.js`，`/state` 这条就永远算「有」）；不带尾巴的 `/state` 与 `/icon/` 前缀按子串判；③图里出现的路由不许是代码中不存在的（照着幻影路由排障会查空）；④图里点名的 `.ps1/.ahk/.vbs` 必须真实存在；⑤角标带「依据 dev 分支 `<code>哈希</code>` + 日期」。目录不在就 `skip`（架构图只在本机发布包目录）。目录可用 `DSH_PKG` 覆盖，便于在沙箱里做负向验证 |
+| CON-025 | **用例条数与文档三处对齐**：`docs\项目地图.md` 的 §0 阅读路径与 §4.1 模块表长期写着「101 条用例」，而实际已经 106 条 —— 每轮都在 `tests\README.md` 与日志里改数字，偏偏漏了这份「全局索引」，而「验这套还好着吗」正是从那里点进去跑的。判据：实际条数（cases 目录里 `^Test-Case` 的唯一编号，顺带查重号）= README 的「合计 N 条」= 项目地图 §0/§4.1 两处「N 条用例」，且每个编号在 README 的清单里都有一行（新增用例忘了写文档也会红）。§9 变更记录里「53 条用例」是当时的实况，不参与比对（2026-12-03） |
 
 ### 30-security · 安全风险（8 条）
 | 编号 | 查什么 |
@@ -204,7 +206,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1 -Intrusive
 | DAT-008 | **待办生成物整份替换**：`SyncTodoFile` 不许「先 `FileDelete(TODO_JS)` 再 `FileAppend`」（删成功后有「文件不存在」空窗，壁纸 10 秒热加载会读到空面板；删失败则追加在旧内容后面，每次同步再叠一份 `__TODO_TS`，只增不减且 `node --check` 照样过）；必须走 `WriteFileAtomic`（tmp + `FileMove`，`UTF-8-RAW` 与代理侧一致）。活体看真实 `todo-data.js` 是否只有 1 份定义（2026-11-10 修） |
 | DAT-009 | **图标重建失败时不毁旧图标**：在临时副本上把 `Add-Type` 换成必抛异常，验证「非 0 退出 + 旧图标原样保留 + `icons.new-*` 暂存目录清理干净 + stderr 有 `add-type` 提示」。判据用 `ProcessStartInfo` 起子进程（本机 PS 5.1 的 `Start-Process -RedirectStandard*` 有 bug，会以「测试手法坏了」的形状假红，2026-11-15 修） |
 
-合计 106 条。
+合计 108 条。
 
 ---
 

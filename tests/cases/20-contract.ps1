@@ -864,3 +864,43 @@ Test-Case CON-024 '契约' '架构图自检：结构完整、整体图路由一�
         $plainRoutes.Count + ' 条按子串判）+ 图内 ' + $nFiles + ' 处文件名真实存在 + 角标齐全（共画到 ' +
         $nRoutes + ' 处路由引用）')
 } -Hint '重画架构图后跑这条；红了先改图，不要改代码去迁就图（目录可用 DSH_PKG 覆盖）'
+
+Test-Case CON-025 '契约' '用例条数与文档三处对齐（新增用例忘改文档会被当场抓住）' low {
+    # 2026-12-03：`docs\项目地图.md` 的 §0 阅读路径与 §4.1 模块表都还写着「101 条用例」，
+    # 而实际已经 106 条 —— 一个多月里每轮都在 `tests\README.md` 和日志里改数字，
+    # 偏偏漏了这份「全局索引」。数字漂了没人看得出来：它不影响退出码，也没有任何判据盯着，
+    # 而「要我验这套还好着吗」正是从这里点进去跑的。
+    # 判据：①实际条数 = cases 目录里 `^Test-Case` 的唯一编号数（顺便查重号）；
+    #       ②README 的「合计 N 条」；③项目地图 §0 与 §4.1 两处「N 条用例」；
+    #       ④每个编号在 README 的用例清单里都有一行（新增用例忘了写文档，这条会红）。
+    #       §9 变更记录里那句「53 条用例」是当时的实况，不参与比对。
+    $root = Get-DshRoot
+    $ids = New-Object System.Collections.ArrayList
+    foreach ($f in (Get-ChildItem (Join-Path $root 'tests\cases') -Filter '*.ps1' -ErrorAction Stop)) {
+        $ft = Read-Raw $f.FullName
+        foreach ($m in [regex]::Matches($ft, '(?m)^Test-Case\s+([A-Z]{3}-\d{3})')) { [void]$ids.Add($m.Groups[1].Value) }
+    }
+    if ($ids.Count -lt 50) { throw ('只数到 ' + $ids.Count + ' 条用例（cases 目录没解析对）') }
+    $dup = @($ids | Group-Object | Where-Object { $_.Count -gt 1 } | ForEach-Object { $_.Name })
+    if ($dup.Count -gt 0) { throw ('用例编号重复：' + ($dup -join '、')) }
+    $actual = $ids.Count
+
+    $readme = Read-Raw (Join-Path $root 'tests\README.md')
+    $rmTxt = [regex]::Match($readme, '合计\s*(\d+)\s*条')
+    if (-not $rmTxt.Success) { throw 'tests\README.md 里找不到「合计 N 条」' }
+    $rmTotal = [int]$rmTxt.Groups[1].Value
+    if ($rmTotal -ne $actual) { throw ('README 写「合计 ' + $rmTotal + ' 条」，实际跑了 ' + $actual + ' 条') }
+
+    $map = Read-Raw (Join-Path $root 'docs\项目地图.md')
+    $m1 = [regex]::Match($map, '（(\d+)\s*条用例，退出码')
+    if (-not $m1.Success) { throw '项目地图 §0 找不到「（N 条用例，退出码…」—— 阅读路径那一行改坏了？' }
+    if ([int]$m1.Groups[1].Value -ne $actual) { throw ('项目地图 §0 写「' + $m1.Groups[1].Value + ' 条用例」，实际 ' + $actual + ' 条') }
+    $m2 = [regex]::Match($map, '\*\*测试模块\*\*（(\d+)\s*条用例')
+    if (-not $m2.Success) { throw '项目地图 §4.1 找不到「**测试模块**（N 条用例…」' }
+    if ([int]$m2.Groups[1].Value -ne $actual) { throw ('项目地图 §4.1 写「' + $m2.Groups[1].Value + ' 条用例」，实际 ' + $actual + ' 条') }
+
+    $noDoc = @($ids | Where-Object { $readme.IndexOf('| ' + $_ + ' |') -lt 0 })
+    if ($noDoc.Count -gt 0) { throw ('这些用例在 tests\README.md 的清单里没有一行：' + ($noDoc -join '、')) }
+
+    ('实际 ' + $actual + ' 条 = README 合计 = 项目地图 §0/§4.1；' + $actual + ' 个编号在 README 清单里都有行')
+} -Hint '症状：项目地图说「101 条用例」而实际 106 条 —— 数字漂了不影响退出码，但按文档点进去跑的人会对不上'

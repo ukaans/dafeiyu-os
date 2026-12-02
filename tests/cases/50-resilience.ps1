@@ -1305,11 +1305,16 @@ Test-Case RES-025 '健壮' '天气取数失败要留痕（源挂了不许只剩�
     if ($t -notmatch '\$weatherFailN\+\+') { throw '没有失败计数器（限流与恢复都无从谈起）' }
     if ($t -notmatch 'TotalMinutes\s+-ge\s+\d+') { throw '失败日志没有限流（300s 一轮会刷满日志）' }
     # catch 分支必须真的写日志（只在注释里写不算）
-    $ci = $t.IndexOf('weather: fetch failed')
-    if ($ci -lt 0) { throw '找不到取数失败的日志行' }
-    $cs = $t.LastIndexOf('} catch {', $ci)
+    # 2026-12-03：这里原来直接 IndexOf('weather: fetch failed') —— 而 wxmon.ps1 的**注释**
+    # 也会引用这行日志（本轮就在 Nominatim 熔断那段里引了一次），于是锚点落在注释上，
+    # LastIndexOf('} catch {') 抓到的是上游另一个 catch，chunk 里自然没有计数器，判据自己假红。
+    # 改成：先剥掉整行注释，再锚在**带引号的字符串字面量**上（注释里引用日志名不算代码）。
+    $codeOnly = (($t -split "`r?`n") | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
+    $ci = $codeOnly.IndexOf("'weather: fetch failed")
+    if ($ci -lt 0) { throw '找不到取数失败的日志行（代码里没有这条日志）' }
+    $cs = $codeOnly.LastIndexOf('} catch {', $ci)
     if ($cs -lt 0) { throw '取数失败的日志不在 catch 分支里' }
-    $chunk = $t.Substring($cs, [Math]::Min(1500, $t.Length - $cs))
+    $chunk = $codeOnly.Substring($cs, [Math]::Min(1500, $codeOnly.Length - $cs))
     if ($chunk -notmatch 'weatherFailN\+\+') { throw '取数失败分支里没有计数器自增' }
     if ($chunk -notmatch 'Write-WxLog') { throw '取数失败分支里没有 Write-WxLog（还是静默的）' }
 

@@ -206,9 +206,25 @@ function Get-CityFromNominatim([double]$la, [double]$lo) {
     # OpenStreetMap Nominatim：免费、无 key，要求带 UA、<=1 次/秒（我们最多 15 分钟一次，远低于限制）。
     # 本机实测常年不可用（2026-12-01 前一整夜连续 20+ 轮全是 12s「操作超时」），
     # 所以它只能当**第一选择**，不能当唯一选择 —— 否则下面的坐标永远换不出城市名。
+    #
+    # 熔断（2026-12-03）：12-01 起它在本机 **每一轮都失败**（wxmon.log 里每 15 分钟一行
+    #   `reverse-geo(nominatim) failed: 操作超时`，三天一次没成）。代价是每轮白等 6 秒，
+    #   还把 `weather: fetch failed` 这类真信号埋在几百行同款噪音里。
+    #   连续失败 3 次 → 停 60 分钟（这段时间连请求都不发，直接返回空串，由第二家接管），
+    #   到点只放**一次**探测；拿到响应就复位（哪怕解析不出城市名 —— 那是坐标的问题，
+    #   不是服务的问题），网络恢复不需要重启进程。跳过的轮次不打日志。
+    #   两个阈值写在函数里而不是文件头常量：STA-025 要把它整段取出来跑活体。
+    if (-not $script:nomTrip) { $script:nomTrip = 3 }
+    if (-not $script:nomCool) { $script:nomCool = 60 }
+    if ($script:nomFails -isnot [int]) { $script:nomFails = 0 }
+    if ($script:nomSkipUntil -isnot [datetime]) { $script:nomSkipUntil = [DateTime]::MinValue }
+    if ((Get-Date) -lt $script:nomSkipUntil) { return '' }
     try {
         $u = "https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=$la&lon=$lo&accept-language=zh-CN&zoom=10"
         $r = Invoke-RestMethod -TimeoutSec 6 -Uri $u -Headers @{ 'User-Agent' = 'DesktopPage/1.0 (desktop drawer weather)' }
+        # 能拿到响应就说明服务可达 —— 复位熔断，别让几小时前的失败继续按住它
+        $script:nomFails = 0
+        $script:nomSkipUntil = [DateTime]::MinValue
         $city = ''
         # 中文结果里 address.city 常是「区」（天河区），真正的市藏在 display_name（…, 广州市, 广东省, …）
         if ($r.display_name) {
@@ -226,7 +242,13 @@ function Get-CityFromNominatim([double]$la, [double]$lo) {
         if ($city) { return ($city -replace '市$', '') }
         return ''
     } catch {
-        Write-WxLog ('reverse-geo(nominatim) failed: ' + $_.Exception.Message)
+        $script:nomFails = $script:nomFails + 1
+        if ($script:nomFails -ge $script:nomTrip) {
+            $script:nomSkipUntil = (Get-Date).AddMinutes($script:nomCool)
+            Write-WxLog ('reverse-geo(nominatim) failed ' + $script:nomFails + ' in a row: ' + $_.Exception.Message + ' -- skip ' + $script:nomCool + ' min')
+        } else {
+            Write-WxLog ('reverse-geo(nominatim) failed: ' + $_.Exception.Message)
+        }
         return ''
     }
 }
