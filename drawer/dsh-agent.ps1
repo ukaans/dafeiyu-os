@@ -110,12 +110,12 @@ if ($wallDir) {
 
 # ===== 日志 =====
 # 之前这个脚本失败是"静默退出"（catch { exit 1 }），控制台只显示"本地代理没有响应"，
-# 没有任何线索。现在所有关键节点都写 dsh-agent.log，超过 256KB 自动清空。
+# 没有任何线索。现在所有关键节点都写 dsh-agent.log，超过 256KB 轮转成 .1（改名，不截空）。
 $agentLog = Join-Path $appDir 'dsh-agent.log'
 function Agent-Log([string]$msg) {
     try {
         if ((Test-Path $agentLog) -and ((Get-Item $agentLog -ErrorAction SilentlyContinue).Length -gt 262144)) {
-            [System.IO.File]::WriteAllText($agentLog, '')
+            try { Move-Item -LiteralPath $agentLog -Destination ($agentLog + '.1') -Force -ErrorAction Stop } catch { }
         }
         [System.IO.File]::AppendAllText($agentLog, ('{0}  {1}{2}' -f (Get-Date -Format 'MM-dd HH:mm:ss'), $msg, [Environment]::NewLine), (New-Object System.Text.UTF8Encoding($false)))
     } catch { }

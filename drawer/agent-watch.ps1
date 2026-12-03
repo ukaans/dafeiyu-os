@@ -33,7 +33,7 @@ function Watch-Log([string]$msg) {
     $line = (Get-Date).ToString('MM-dd HH:mm:ss') + '  ' + $msg
     try {
         if ((Test-Path $logFile) -and ((Get-Item $logFile).Length -gt 256KB)) {
-            [System.IO.File]::WriteAllText($logFile, '')
+            try { Move-Item -LiteralPath $logFile -Destination ($logFile + '.1') -Force -ErrorAction Stop } catch { }
         }
         [System.IO.File]::AppendAllText($logFile, $line + "`r`n", (New-Object System.Text.UTF8Encoding($false)))
     } catch { }

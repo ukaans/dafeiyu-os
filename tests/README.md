@@ -74,7 +74,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1 -Intrusive
 
 ## 4. 用例清单
 
-### 10-static · 静态完整性（22 条）
+### 10-static · 静态完整性（25 条）
 | 编号 | 查什么 |
 |---|---|
 | STA-001 | 25 个核心文件在位 |
@@ -103,7 +103,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1 -Intrusive
 | STA-024 | **城市名不跟着语言抖（同一地点沿用旧名，真搬城市照旧跟随）**：`Resolve-Loc` 每 15 分钟重解析，系统定位 + 两家反查同时失手的那一轮会退回 `ipinfo.io`（只给英文名），下一轮中文源回来又改回中文 —— 面板上的地名在「北京 / Beijing」之间来回跳（`wxmon.log` 12-01 22:31 / 22:47 各一次），同一地点两套坐标（差 6 km）还会让温度数值跟着抖。判据：①`Merge-StableCity` 必须接在**两处**（启动 + 每 15 分钟重解析，只接一处等于没接）；②启动路径必须先 `Load-Loc` 当名称记忆（`$locPrev` 在 `Resolve-Loc` 之前）；③`Test-SamePlace` 必须同时比较经纬度、阈值落在 0.05~2 度之间（太大 → 换城市也被按住，太小 → 等于没有稳定器）；④函数级活体四形态：同一地点换英文名 → 名字沿用旧的、坐标与 `src` 取新的、恰好一行 `keep` 日志；真换城市（北京→上海）→ 必须采纳新值且不记 `keep`；名字相同 → 采纳新坐标、不记日志；首次解析 / 解析失败 → 原样返回（2026-12-02） |
 | STA-025 | **Nominatim 连续失败要熔断**：`Get-CityFromNominatim` 每轮 6 秒 `-TimeoutSec`，而它在本机从 12-01 起**每一轮都失败**（`wxmon.log` 每 15 分钟一行 `reverse-geo(nominatim) failed: 操作超时`，一天约 96 行）—— 亏的是每轮白等 6 秒，还有把 `weather: fetch failed`（真正的信号）埋在成百行同款噪音里；城市不受影响，第二家 BigDataCloud 一直能接住。判据：①失败计数 + 跳过截止时间两个状态；②跳过判断必须在 `Invoke-RestMethod` **之前**（写在后面等于照旧白等）；③阈值 2~10 次、冷却 10~240 分钟；④拿到响应必须复位（网络恢复不用重启进程）；⑤函数级活体五形态：失败两次不熔断 / 第三次熔断并留痕 `N in a row … skip 60 min` / 熔断期内**零请求零日志** / 冷却到点只放一次探测 / 恢复后计数归零且日志退回普通一行（2026-12-03） |
 
-### 20-contract · 契约一致性（24 条）
+### 20-contract · 契约一致性（26 条）
 | 编号 | 查什么 |
 |---|---|
 | CON-001 | **代理端口单一配置源**：`drawer\agent-config.ps1` 里 `$AgentPort` 是唯一值；三个 ps1 dot-source 它（`-Port` 默认 0，不再写死）；代理启动写 `agent-port.txt` 与 Lively 目录 `port.js`，AHK / 壁纸都读生成物；`install.ps1` 也生成这两份。运行态再校验 `agent-port.txt` 与配置一致（2026-11-11，原 9 处写死 17433） |
@@ -131,6 +131,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1 -Intrusive
 | CON-023 | **summon 前缀命令：`prefix` 字段与 `SummonTick` 匹配逻辑一致**。三组断言：①静态形状 —— `SummonTick` 必须仍是「先精确（`SUMMON_CMDS.Has(cmd)`）再只对 `prefix:true` 走前缀」，`if !e.prefix` 后必须紧接 `continue`，前缀比较与取参仍是 `SubStr(cmd,1,StrLen(name))` / `SubStr(cmd,StrLen(name)+1)`；②表自洽 —— `prefix:true` 的名字必须以 `=` 结尾（否则任何以它开头的输入都被吞），`prefix:false` 的不许以 `=` 结尾（否则参数永远进不来），两两不许互为前缀（否则结果依赖声明顺序）；③可达性模拟 —— 按真实顺序跑一遍，12 条命令的样本必须各自唯一命中自己。2026-11-22 新增：这个字段此前没人盯，把 `log=` 改成 `prefix:false` 会让 `log=200` 永久不可达，而 `SummonTick` 对未知命令静默忽略、日志干净，表现成「写了 `summon.cmd` 没反应」 |
 | CON-024 | **架构图自检**：三张 HTML（`E:\DSHWORK\pkg\`，仓库外、无版本控制）必须①以 `</html>` 结尾、`div/section/table/svg/tr/td/g` 开闭相等、没有半截闭合标签（`</tr` 少个 `>` 浏览器能容忍、肉眼看不出来，2026-11-26 真踩过）；②整体图必须把 `$script:ROUTES` 里带 `.gif/.js` 尾巴的 23 条路由**一条不漏、也不许多画**（按 token 集合相等判，不按「子串出现过」—— 旧判据下图上写了 `/state.js`，`/state` 这条就永远算「有」）；不带尾巴的 `/state` 与 `/icon/` 前缀按子串判；③图里出现的路由不许是代码中不存在的（照着幻影路由排障会查空）；④图里点名的 `.ps1/.ahk/.vbs` 必须真实存在；⑤角标带「依据 dev 分支 `<code>哈希</code>` + 日期」。目录不在就 `skip`（架构图只在本机发布包目录）。目录可用 `DSH_PKG` 覆盖，便于在沙箱里做负向验证 |
 | CON-025 | **用例条数与文档三处对齐**：`docs\项目地图.md` 的 §0 阅读路径与 §4.1 模块表长期写着「101 条用例」，而实际已经 106 条 —— 每轮都在 `tests\README.md` 与日志里改数字，偏偏漏了这份「全局索引」，而「验这套还好着吗」正是从那里点进去跑的。判据：实际条数（cases 目录里 `^Test-Case` 的唯一编号，顺带查重号）= README 的「合计 N 条」= 项目地图 §0/§4.1 两处「N 条用例」，且每个编号在 README 的清单里都有一行（新增用例忘了写文档也会红）。§9 变更记录里「53 条用例」是当时的实况，不参与比对（2026-12-03） |
+| CON-026 | **数据文件表的写者列与代码对得上**：§5 的「写者」列是排障起点（「这个文件是谁写的」），却是手写软事实 —— 脚本改名、写者换代都不会有人发现，照着一份过期的表去 grep 等于白查（`CON-021` 修的是同一类事的另一半）。判据只咬「明确点名了某个 `.ps1/.ahk/.vbs`」的行：文件必须真实存在，且它的**代码**里（剥掉注释行；`.vbs` 按 UTF-16 读）必须真的出现这一行第一列的第一个数据文件名 —— 只按全文找会被注释骗过（`hwmon.ps1` 的注释就写着「与 `wxmon.hb` 同一套」，2026-12-04 首版判据就是这么把错配判成对的）。实测 11 处写者全部对得上；写者写成「代理 / AHK / 三端 / 各脚本 / 生成物」的 25 行不参与比对（那要读实现才知道，属人判） |
 
 ### 30-security · 安全风险（8 条）
 | 编号 | 查什么 |
@@ -163,7 +164,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1 -Intrusive
 | RUN-014 | **`wxmon.hb` 心跳新鲜**：pid 只能证明进程还在，「进程在、循环不动」这台机器上真发生过两次（2026-11-24 冻 12 小时、11-25 睡眠后延迟两分半）。判据 = 心跳文件存在、内容是 `ts=<epoch毫秒>`、不晚于当前时间 120s 以上、mtime 距今 ≤900s（3 个周期）；机器恢复通电不足 900s 时只报数值不判红 |
 | RUN-015 | **`hwmon.hb` 心跳新鲜**：与 `RUN-014` 同构（2026-11-26 加）。`hwmon` 每 2 秒写一次 `hw-data.js`，卡住时硬件面板只是冻在最后一帧、pid 判活看不出来；判据 = 心跳文件存在、内容 `ts=<epoch毫秒>`、mtime 距今 ≤180s（2s × 90 轮，与 `ensure-all` 采样段的阈值一致），机器恢复通电不足 180s 时只报数不判红 |
 
-### 50-resilience · 健壮性与容量（24 条）
+### 50-resilience · 健壮性与容量（27 条）
 | 编号 | 查什么 |
 |---|---|
 | RES-001 | `wheel.log` / `dsh-run.log` **有 256KB 轮转**（查写入方代码里的阈值 + `FileMove`/`Move-Item` 改名，不只看尺寸）+ 未超 1MB |
@@ -192,6 +193,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1 -Intrusive
 | RES-024 | **采样写盘失败要留痕（心跳新鲜 ≠ 数据写进去了）**：两个采样脚本的写盘分支原来都是 `try { … } catch { }` —— 壁纸目录被换掉 / 权限变了 / 文件被占住时异常被吞掉，而心跳照旧每轮刷新，于是 `ensure-all` 判「它在转」、`verify.ps1` 判「心跳新鲜」、`RUN-014/15` 全绿，面板却冻在最后一帧（只有 `RES-009` 会报，而它还可能被「机器刚睡醒」的宽限解释成 warn）。三段判据：①静态 —— 两个脚本必须把写盘失败写进自己的日志（`hwmon.log` / `wxmon.log`，含 `write failed` 与 `write ok (recovered`）、`Move-Item` 必须带 `-ErrorAction Stop`（本仓库常驻脚本的 `$ErrorActionPreference` 都是 `SilentlyContinue`，不加它函数会把失败当成成功）、换壁纸目录要留 `dir:`、启动要留 `start pid=… dir=…`；②静态 —— `verify.ps1` 在心跳之外必须再看壁纸目录里那份数据文件的 mtime（心跳只说循环在转，不说数据写进去了）；③活体 —— 把 `hwmon.ps1` 拷进沙箱（互斥体加 `_SANDBOX`、`LOCALAPPDATA` 指沙箱、目录复核间隔 1 秒），先用同名目录挡住 `hw-data.tmp` → 必须写失败 + 留痕 + 心跳照旧；移开障碍 → 必须自己恢复；把沙箱壁纸目录搬走 → 必须自己跟到含 `dsh.js` 的新目录（2026-11-30） |
 | RES-025 | **天气取数失败要留痕（源挂了不许只剩一个不动的 `upd`）**：`wxmon.ps1` 的失败分支只把上次正文重写一遍并刷新 `ts`，姿势本身是对的（壁纸不会卡在旧值上），但它**一行日志都不写** —— 天气源挂三个小时，`wx-data.js` 的 mtime 每 300s 照旧前进，于是 `RES-009`、`verify.ps1` 的数据文件新鲜度、`wxmon.hb` 心跳全绿，屏幕上只有一个不再变化的 `upd`（与 11-24「进程活着但不动」、11-30「心跳新鲜但没写盘」同一族）。判据：①静态 —— 必须有 `weather: fetch failed` / `weather: recovered after` / `$weatherFailN++` / 限流（`TotalMinutes -ge N`），且这些日志必须在 `catch` 分支里（只在注释里写不算）；②活体 —— 把脚本拷进沙箱（互斥体加 `_SBX`、`LOCALAPPDATA` 与 `DSH_WALLPAPER` 指沙箱、**所有外网主机换成 `127.0.0.1:9`**），种一份 `wx-data.js`：必须留下失败日志、几秒内多轮只记 1 行（限流）、上次正文（`city` / `temp`）原样保留且 `ts` 前进（2026-12-01） |
 | RES-026 | **采样进程刚起时不许误报「心跳不存在」**：`wxmon` 启动要先定位（系统定位 8s + 反查 6s/8s + IP 三家，全失手 40 秒以上），而心跳原来只写在循环末尾 —— 这段窗口里 `verify.ps1` 判 `[FAIL] wxmon 不健康（心跳文件不存在）—— 自愈也没成功`（实测 2026-12-02 02:12，进程完全正常）；同时 `ensure-all` 的 `$spAge=-1` 让两个分支都不进（真卡死在首次定位里反而没人管）。判据：①静态 —— `Write-WxHb` 必须在**pid 落盘之后、`Resolve-Loc` 之前**被调用一次，且循环里还要继续刷（`Write-WxHb` ≥ 3 处）；`verify.ps1` 要认「刚起」（看 `StartTime`）且宽限有上界（300 秒），且该分支必须排在判 FAIL 之前；②活体 —— 沙箱里把 `Resolve-Loc` 换成 `Start-Sleep 25` 模拟慢启动，心跳必须 8 秒内出现；③活体 —— `verify.ps1 -InstallDir` 指向假安装目录：「pid 在、没有心跳」且进程刚起 → 只记 info；换成存在 600 秒以上的进程 → 仍然 FAIL（2026-12-02） |
+| RES-027 | **常驻日志按「改名」轮转，不原地截空**：`dsh-agent.log` / `agent-watch.log` / `ensure-all.log` 原来超 256KB 时是 `WriteAllText('')` 原地清空（而同系统的 `wheel.log` / `audit.log` / `hwmon.log` / `wxmon.log` / `dock-add-host.log` 早就都是改名成 `.1`）。实测代价：代理进程从 11-26 14:31 连续跑到 12-04（7.5 天），`dsh-agent.log` 里却只剩 12-03 22:15 起的 3.8 小时（97KB / 1269 行）—— 每约 10 小时被静默抹一次且不留 `.1`，「昨晚三点它为什么重启」已经无从查起。判据：①静态 —— 三处都必须有 `Move-Item … '.1' -Force -ErrorAction Stop`，且剥掉注释后不许再出现 `WriteAllText(<日志变量>, '')`；②活体（函数级，三份各跑一遍）—— 300KB 老日志 + 写一条 → 老内容进 `.1`、主文件只留新那一行；占住 `.1`（只读句柄）→ 改名失败但历史必须原样留着（不许截空）；放开句柄再写 → 必须当场轮转（说明失败后会重试，不是永久哑火）（2026-12-04） |
 
 ### 60-data · 数据完整性（9 条）
 | 编号 | 查什么 |
@@ -206,7 +208,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1 -Intrusive
 | DAT-008 | **待办生成物整份替换**：`SyncTodoFile` 不许「先 `FileDelete(TODO_JS)` 再 `FileAppend`」（删成功后有「文件不存在」空窗，壁纸 10 秒热加载会读到空面板；删失败则追加在旧内容后面，每次同步再叠一份 `__TODO_TS`，只增不减且 `node --check` 照样过）；必须走 `WriteFileAtomic`（tmp + `FileMove`，`UTF-8-RAW` 与代理侧一致）。活体看真实 `todo-data.js` 是否只有 1 份定义（2026-11-10 修） |
 | DAT-009 | **图标重建失败时不毁旧图标**：在临时副本上把 `Add-Type` 换成必抛异常，验证「非 0 退出 + 旧图标原样保留 + `icons.new-*` 暂存目录清理干净 + stderr 有 `add-type` 提示」。判据用 `ProcessStartInfo` 起子进程（本机 PS 5.1 的 `Start-Process -RedirectStandard*` 有 bug，会以「测试手法坏了」的形状假红，2026-11-15 修） |
 
-合计 108 条。
+合计 110 条。
 
 ---
 

@@ -899,8 +899,63 @@ Test-Case CON-025 '契约' '用例条数与文档三处对齐（新增用例忘�
     if (-not $m2.Success) { throw '项目地图 §4.1 找不到「**测试模块**（N 条用例…」' }
     if ([int]$m2.Groups[1].Value -ne $actual) { throw ('项目地图 §4.1 写「' + $m2.Groups[1].Value + ' 条用例」，实际 ' + $actual + ' 条') }
 
+    # 第三处（2026-12-04 补）：README 每个分节标题里的「（N 条）」也是手写的。实测 10-static 写 22
+    # （实际 25）、20-contract 写 24（实际 25）、50-resilience 写 24（实际 26）—— 只盯「合计」时这几个
+    # 数字可以随便漂，而分诊时「这一类还剩几条没跑」全靠它们。按「标题编号 → cases 目录同名文件」数。
+    $secBad = @()
+    foreach ($h in [regex]::Matches($readme, '(?m)^###\s+(\d\d)-([a-z]+)\s*·[^\r\n]*（(\d+)\s*条）')) {
+        $sc = $h.Groups[1].Value; $sn = $h.Groups[2].Value; $decl = [int]$h.Groups[3].Value
+        $sf = Join-Path $root ('tests\cases\' + $sc + '-' + $sn + '.ps1')
+        if (-not (Test-Path -LiteralPath $sf)) { $secBad += ($sc + '-' + $sn + ' 这一节在 cases 目录里没有同名文件'); continue }
+        $real = ([regex]::Matches((Read-Raw $sf), '(?m)^Test-Case\s+[A-Z]{3}-\d{3}')).Count
+        if ($real -ne $decl) { $secBad += ($sc + '-' + $sn + ' 写「' + $decl + ' 条」，文件里 ' + $real + ' 条') }
+    }
+    if ($secBad.Count -gt 0) { throw ('README 分节小计与用例文件对不上：' + ($secBad -join '；')) }
+
     $noDoc = @($ids | Where-Object { $readme.IndexOf('| ' + $_ + ' |') -lt 0 })
     if ($noDoc.Count -gt 0) { throw ('这些用例在 tests\README.md 的清单里没有一行：' + ($noDoc -join '、')) }
 
-    ('实际 ' + $actual + ' 条 = README 合计 = 项目地图 §0/§4.1；' + $actual + ' 个编号在 README 清单里都有行')
+    ('实际 ' + $actual + ' 条 = README 合计 = README 六个分节小计 = 项目地图 §0/§4.1；' + $actual + ' 个编号在 README 清单里都有行')
 } -Hint '症状：项目地图说「101 条用例」而实际 106 条 —— 数字漂了不影响退出码，但按文档点进去跑的人会对不上'
+Test-Case CON-026 '契约' '数据文件表的写者列与代码对得上（脚本改名 / 换写者会被立刻抓住）' low {
+    # §5 那张表是排障起点：「这个文件是谁写的、谁在读」。但写者列是手写软事实 ——
+    # 脚本改名、写者换代都不会有人发现，照着一份过期的表去 grep 等于白查
+    # （CON-021 修的是同一类事的另一半：components.md 的契约表漏了 5 条路由）。
+    # 判据只咬「明确点名了某个 .ps1/.ahk/.vbs」的行：文件必须真实存在，
+    # 且它的源码里必须真的出现这一行第一列的第一个数据文件名。
+    # 写者写成「代理 / AHK / 三端 / 各脚本 / 生成物」的行不参与比对（那要读实现才知道，属人判）。
+    $root = Get-DshRoot
+    $doc = Read-Raw (Join-Path $root 'docs\项目地图.md')
+    $i = $doc.IndexOf('## 5. 数据文件')
+    if ($i -lt 0) { throw '项目地图里找不到 §5 数据文件' }
+    $j = $doc.IndexOf('## 6.', $i); if ($j -lt 0) { $j = $doc.Length }
+    $sec = $doc.Substring($i, $j - $i)
+    $checked = 0; $skipped = 0; $bad = @()
+    foreach ($line in ($sec -split "`r?`n")) {
+        if ($line -notmatch '^\|\s*`') { continue }
+        $cells = $line.Split('|')
+        if ($cells.Count -lt 4) { continue }
+        $names = @([regex]::Matches($cells[1], '`([^`]+)`') | ForEach-Object { $_.Groups[1].Value } | Where-Object { $_ -notmatch '[*\\]' })
+        $scripts = @([regex]::Matches($cells[2], '`([A-Za-z0-9_.\-]+\.(ps1|ahk|vbs))`') | ForEach-Object { $_.Groups[1].Value })
+        if ($scripts.Count -eq 0 -or $names.Count -eq 0) { $skipped++; continue }
+        $data = $names[0]
+        foreach ($s in $scripts) {
+            $checked++
+            $path = $null
+            foreach ($cand in @((Join-Path $root ('drawer\' + $s)), (Join-Path $root $s), (Join-Path $root ('tests\' + $s)))) {
+                if (Test-Path -LiteralPath $cand) { $path = $cand; break }
+            }
+            if (-not $path) { $bad += ($data + ' 的写者列点名 ' + $s + '，但仓库里没有这个文件'); continue }
+            $src = [System.IO.File]::ReadAllText($path, [System.Text.Encoding]::UTF8)
+            # .vbs 是 UTF-16LE：按 UTF-8 读会满屏 \0，此时换编码重读一次。
+            if ($src.IndexOf([char]0) -ge 0) { $src = [System.IO.File]::ReadAllText($path, [System.Text.Encoding]::Unicode) }
+            # 只认代码里的出现：注释里提到别人的文件名不算「它写这个文件」
+            # （hwmon.ps1 的注释就写了「与 wxmon.hb 同一套」，按全文找会把错配判成对的）。
+            $cmt = if ($s -like '*.vbs') { '''' } else { '#' }
+            $code = (@(($src -split "[\r\n]+") | Where-Object { -not $_.TrimStart().StartsWith($cmt) }) -join ([string][char]10))
+            if ($code.IndexOf($data) -lt 0) { $bad += ($data + ' 的写者列点名 ' + $s + '，但那个脚本里根本没出现过「' + $data + '」') }
+        }
+    }
+    if ($bad.Count -gt 0) { throw ($bad -join '；') }
+    ('§5 里点名脚本的 ' + $checked + ' 处写者与代码对得上（另 ' + $skipped + ' 行写者写成「代理 / AHK / 三端」这类，不做代码比对）')
+} -Hint '症状：照着 §5 的「写者」列去 grep，找不到那个脚本 / 脚本里根本不写这个文件 —— 说明表过期了（文件改名或写者换代）'

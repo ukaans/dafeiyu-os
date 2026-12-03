@@ -1480,3 +1480,82 @@ Test-Case RES-026 '健壮' '采样进程刚起时不许误报「心跳不存在�
 
     'pid 落盘即写第一份心跳（沙箱里把首次定位卡住 25 秒，8 秒内仍看到心跳）；verify 对「刚起」只记 info、对老进程照旧 FAIL'
 } -Hint '症状：刚重启采样进程那半分钟里跑 verify.ps1，报「wxmon 不健康（心跳文件不存在）—— 自愈也没成功」，而进程其实在正常跑首次定位'
+Test-Case RES-027 '健壮' '常驻日志按「改名」轮转，不原地截空（历史不会在需要它的时候被抹成 0 字节）' medium {
+    # 2026-12-04：dsh-agent.log / agent-watch.log / ensure-all.log 三份一直是
+    # 「超 256KB 就 WriteAllText('')」，而同一套系统里 wheel.log / audit.log / hwmon.log /
+    # wxmon.log / dock-add-host.log 早就都是「改名成 .1」才轮转。实测代价：代理进程从
+    # 11-26 14:31 一直运行到现在（7.5 天），dsh-agent.log 里却只剩 12-03 22:15 起的
+    # 3.8 小时（1269 行 / 97KB）—— 每约 10 小时被静默抹一次，且不留 .1：想问
+    # 「昨晚三点代理为什么重启」，答案已经被它自己删掉了。
+    # 这是 RES-016 那条不变式的姊妹项：轮转只许改名，不许原地截空
+    # （截空一旦与改名脱钩，历史和它唯一的备份就会一起没）。
+    $root = Get-DshRoot
+    $targets = @(
+        @{ File = 'drawer\dsh-agent.ps1';   Sig = 'function Agent-Log'; Fn = 'Agent-Log'; Var = 'agentLog'; Log = 'dsh-agent.log' }
+        @{ File = 'drawer\agent-watch.ps1'; Sig = 'function Watch-Log'; Fn = 'Watch-Log'; Var = 'logFile';  Log = 'agent-watch.log' }
+        @{ File = 'drawer\ensure-all.ps1';  Sig = 'function Log';       Fn = 'Log';       Var = 'logFile';  Log = 'ensure-all.log' }
+    )
+    $bad = @()
+    $blocks = @()
+    foreach ($t in $targets) {
+        $src = Read-Raw (Join-Path $root $t.File)
+        $i = $src.IndexOf($t.Sig)
+        if ($i -lt 0) { $bad += ($t.File + ' 里找不到 ' + $t.Sig); continue }
+        $j = $src.IndexOf("`n}", $i); if ($j -lt 0) { $j = $src.Length }
+        $body = if ($j -lt 0) { $src.Substring($i) } else { $src.Substring($i, $j - $i + 2) }
+        # 只判代码：注释里会引用旧写法（本轮注释就写了「不改名就截空」），不剥会自己判自己。
+        $code = (($body -split "`r?`n") | Where-Object { $_.TrimStart() -notmatch '^#' }) -join "`n"
+        $v = [regex]::Escape('$' + $t.Var)
+        if ($code -match ('WriteAllText\(' + $v + ",\s*''\)")) { $bad += ($t.Log + ' 还在原地截空（WriteAllText 空串 = 历史凭空消失，且没有 .1）') }
+        if ($code -notmatch ('Move-Item[^\r\n]*' + $v + "[^\r\n]*\.1'")) { $bad += ($t.Log + ' 没有把文件改名成 .1（缺 Move-Item … .1）') }
+        if ($code -notmatch 'Move-Item[^\r\n]*-Force') { $bad += ($t.Log + ' 的改名没带 -Force（.1 已存在时改名会失败）') }
+        if ($code -notmatch 'Move-Item[^\r\n]*-ErrorAction\s+Stop') { $bad += ($t.Log + ' 的改名没带 -ErrorAction Stop（脚本里 $ErrorActionPreference 是 SilentlyContinue，失败会被当成成功）') }
+        $blocks += @{ T = $t; Body = $body }
+    }
+    if ($bad.Count -gt 0) { throw ($bad -join '；') }
+
+    # 活体（函数级）：整段取出 Log 函数在临时目录里跑，不碰真实日志。
+    # A 段 300KB 老日志 + 写一条 → 老内容进 .1、新文件只留新这一行；
+    # B 段 占住 .1（只读共享句柄）→ 改名必失败 → 历史必须原样留着（不许截空）；
+    # C 段 放开句柄再写 → 必须当场轮转（说明失败后会重试，不是永久哑火）。
+    $big = 'y' * 300000
+    $enc = New-Object System.Text.UTF8Encoding($false)
+    $rows = @()
+    foreach ($b in $blocks) {
+        $tmp = Join-Path $env:TEMP ('dsh_logrot_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        [void](New-Item -ItemType Directory -Path $tmp -Force)
+        try {
+            $r = & {
+                param($fnSrc, $dir, $varName, $fnName, $bigText, $encObj)
+                $logPath = Join-Path $dir 'probe.log'
+                [System.IO.File]::WriteAllText($logPath, $bigText, $encObj)
+                Set-Variable -Name $varName -Value $logPath
+                . ([scriptblock]::Create($fnSrc))
+                & $fnName 'PROBE-A'
+                $after = (Get-Item -LiteralPath $logPath).Length
+                $bak = $logPath + '.1'
+                $bakSize = 0; if (Test-Path -LiteralPath $bak) { $bakSize = (Get-Item -LiteralPath $bak).Length }
+                $hasNew = ([System.IO.File]::ReadAllText($logPath, $encObj)).Contains('PROBE-A')
+
+                [System.IO.File]::WriteAllText($logPath, $bigText, $encObj)
+                $lock = [System.IO.File]::Open($bak, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+                try { & $fnName 'PROBE-B' } catch { }
+                $kept = (Get-Item -LiteralPath $logPath).Length
+                $lock.Dispose()
+
+                & $fnName 'PROBE-C'
+                $bak3 = (Get-Item -LiteralPath $bak).Length
+                [pscustomobject]@{ After = $after; Bak = $bakSize; HasNew = $hasNew; Kept = $kept; Bak3 = $bak3 }
+            } $b.Body $tmp $b.T.Var $b.T.Fn $big $enc
+        } finally {
+            try { [System.IO.Directory]::Delete($tmp, $true) } catch { }
+        }
+        if ($r.After -gt 4000) { throw ($b.T.Log + ' 轮转后主文件还有 ' + $r.After + ' 字节（老内容没被搬走，只是又追加了一遍）') }
+        if ($r.Bak -lt 299000) { throw ($b.T.Log + ' 轮转后 .1 只有 ' + $r.Bak + ' 字节（300KB 历史没进备份）') }
+        if (-not $r.HasNew) { throw ($b.T.Log + ' 轮转后主文件里找不到刚写的那一行') }
+        if ($r.Kept -lt 299000) { throw ($b.T.Log + ' 改名失败时历史被截空了（' + $r.Kept + ' 字节，应为 30 万级）—— 又是「历史与备份一起丢」') }
+        if ($r.Bak3 -lt 299000) { throw ($b.T.Log + ' 放开句柄后再写一条仍没轮转（.1 = ' + $r.Bak3 + ' 字节）—— 失败后不会重试') }
+        $rows += ($b.T.Log + ' ok')
+    }
+    ('三份日志都是「改名成 .1」；活体三形态（轮转 / 改名失败保历史 / 放开后重试）全过：' + ($rows -join '、'))
+} -Hint '症状：想知道昨晚代理为什么反复重启，翻 dsh-agent.log 却只有最近几小时（进程明明已经跑了几天）—— 它超 256KB 时是原地清空，顺手把历史抹掉且不留 .1'
