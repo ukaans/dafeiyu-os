@@ -642,15 +642,21 @@ Test-Case RES-014 '健壮' '文件召唤：删掉才算消费（AHK SummonTick�
     }
     $sf = Join-Path $inst 'summon.cmd'
     $before = & $countDiag $log
-    [System.IO.File]::WriteAllText($sf, 'diag', (New-Object System.Text.UTF8Encoding($false)))
     $after = $before
-    for ($k = 0; $k -lt 12; $k++) {
-        Start-Sleep -Milliseconds 250
-        $after = & $countDiag $log
-        if ($after -gt $before) { break }
+    # 给两次机会：AHK 的 FileAppend 偶发失败（杀软在扫 / 有进程正好把 wheel.log 占住），而
+    # LogWrite 的 try 没有 catch —— 那一行会被静默吞掉（2026-12-05 12:33 实测：`audit.log` 里
+    # 两行 `summon cmd=diag`，`wheel.log` 只多一行；隔几分钟手写两次都正常落地）。
+    # 「一次没落地」只当成需要重试的现象，两次都没落地才判红。
+    for ($attempt = 0; $attempt -lt 2 -and $after -le $before; $attempt++) {
+        [System.IO.File]::WriteAllText($sf, 'diag', (New-Object System.Text.UTF8Encoding($false)))
+        for ($k = 0; $k -lt 12; $k++) {
+            Start-Sleep -Milliseconds 250
+            $after = & $countDiag $log
+            if ($after -gt $before) { break }
+        }
     }
     if ($after -le $before) {
-        throw ('静态判据齐全，但活体 diag 没落地（diag 行 ' + $before + ' → ' + $after + '）—— 复核把正常命令也挡掉了')
+        throw ('静态判据齐全，但活体 diag 两次都没落到 wheel.log（diag 行 ' + $before + ' → ' + $after + '）—— 要么复核把正常命令也挡掉了，要么抽屉的日志通道断了（先看 wheel.log 还在不在增长）')
     }
     if (Test-Path -LiteralPath $sf) { throw 'diag 落了日志，但 summon.cmd 没被消费掉（文件还在）' }
     ('SummonTick 删完复核、删不掉不派发；活体 diag 落地并被消费（diag 行 ' + $before + ' → ' + $after + '）')
@@ -1559,3 +1565,123 @@ Test-Case RES-027 '健壮' '常驻日志按「改名」轮转，不原地截空�
     }
     ('三份日志都是「改名成 .1」；活体三形态（轮转 / 改名失败保历史 / 放开后重试）全过：' + ($rows -join '、'))
 } -Hint '症状：想知道昨晚代理为什么反复重启，翻 dsh-agent.log 却只有最近几小时（进程明明已经跑了几天）—— 它超 256KB 时是原地清空，顺手把历史抹掉且不留 .1'
+Test-Case RES-028 '健壮' '采样进程刚起时不许把「上一辈子」的心跳当成卡死（心跳比进程还老 = 放过）' medium {
+    # 2026-12-05 12:21 实测：机器 12:20:09 开机，start-all 12:21:03 拉起 hwmon（pid 9296），
+    # 2 分钟巡检 12:21:07 读到的 hwmon.hb 还是上一次开机留下的（age 42850s），复核 2.1 秒没等到
+    # 刷新就把这个刚起 4 秒的正常进程杀了重拉 —— hwmon.log 里 08 秒内连着两条 start，而它其实
+    # 只是第一轮采样还没跑完（Get-CimInstance + CPU 计数器 + nvidia-smi，冷启动 3~10 秒）。
+    # 两处补：①hwmon 启动即写一次心跳（与 wxmon 的 Write-WxHb 同构）—— 冷启动窗口里巡检能看见
+    # 「pid 在 = 心跳至少有一份」；②巡检段多一条**可证伪**的判据：心跳比进程本身活得还久，
+    # 那份心跳就必然不是它写的（上一个实例 / 上一次开机留下的），此时不许判卡死。
+    $root = Get-DshRoot
+    $hw  = Read-Raw (Join-Path $root 'drawer\hwmon.ps1')
+    $ens = Read-Raw (Join-Path $root 'drawer\ensure-all.ps1')
+
+    # ---- 静态：hwmon 必须在第一轮采样之前先写心跳，且心跳仍是 tmp + 原子覆盖 ----
+    $defIx = $hw.IndexOf('function Write-HwHb')
+    $sampleIx = $hw.IndexOf('$proc = Get-CimInstance Win32_Processor')
+    if ($defIx -lt 0) { throw 'hwmon.ps1 没有 Write-HwHb（心跳还散在循环里，第一轮采样之前写不出来）' }
+    if ($sampleIx -lt 0) { throw 'hwmon.ps1 找不到第一轮采样的锚点（$proc = Get-CimInstance Win32_Processor）' }
+    $callIx = $hw.IndexOf('Write-HwHb', $defIx + 10)
+    if ($callIx -lt 0 -or $callIx -gt $sampleIx) { throw 'hwmon.ps1 没有在第一轮采样之前先写一次心跳（冷启动 3~10 秒里巡检读到的是上一次开机那份，会把它杀了重拉）' }
+    if (([regex]::Matches($hw, "WriteAllText\(\`$hbFile \+ '\.tmp'")).Count -ne 1) { throw 'hwmon 的心跳写入不止一处（应该只有 Write-HwHb 一份，散在别处就会有人漏掉原子覆盖）' }
+    if ($hw -notmatch "Move-Item -LiteralPath \(\`$hbFile \+ '\.tmp'\)") { throw 'hwmon 的心跳没有原子覆盖（Move-Item -Force）' }
+
+    # ---- 静态：巡检段的「心跳比进程还老」宽限，且不许把杀路径关掉 ----
+    $s = $ens.IndexOf('# 3b) 采样进程')
+    $e = $ens.IndexOf('# 4) 启动队列')
+    if ($s -lt 0 -or $e -le $s) { throw 'ensure-all 里找不到「3b) 采样进程」段' }
+    $seg = $ens.Substring($s, $e - $s)
+    foreach ($needle in @('$spPidAge', '$spFromPrev', 'just started', 'predates it')) {
+        if ($seg -notmatch [regex]::Escape($needle)) { throw ('采样段没有「心跳比进程还老 → 放过」这条判据（缺 ' + $needle + '）') }
+    }
+    if ($seg -notmatch '\$spPidAge\s*-lt\s*300') { throw '「刚起」宽限不是 300 秒口径（与 verify.ps1 的「刚起 300 秒内只记 info」必须一致）' }
+    if ($seg -notmatch '\$spAge\s*-gt\s*\$spPidAge') { throw '采样段没有把「心跳比进程还老」当成判据（只按 pid 年龄放过会把真卡死也放过）' }
+    if ($seg.IndexOf('$spFromPrev') -gt $seg.IndexOf('taskkill.exe /PID $spPid')) { throw '宽限写在杀之后（等于没写）' }
+    if ($seg -notmatch 'taskkill\.exe /PID \$spPid') { throw '加了宽限却把定点杀删了（真卡死时没人管）' }
+
+    # ---- 活体一：hwmon 第一轮被卡住 6 秒，启动心跳仍必须在 3.5 秒内出现 ----
+    $tmp = Join-Path $env:TEMP ('dsh_hwhb_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    [void](New-Item -ItemType Directory -Path $tmp -Force)
+    $child = $null
+    $helper = $null
+    try {
+        [void](New-Item -ItemType Directory -Path (Join-Path $tmp 'DesktopPage') -Force)
+        $tag = [guid]::NewGuid().ToString('N').Substring(0, 6)
+        $src = [IO.File]::ReadAllText((Join-Path $root 'drawer\hwmon.ps1'), [Text.Encoding]::UTF8)
+        $src2 = $src.Replace("'Global\DesktopPage_hwmon'", ("'Global\DesktopPage_hwmon_sbx" + $tag + "'"))
+        if ($src2 -eq $src) { throw 'hwmon.ps1 的互斥体名变了，沙箱副本没改成独立互斥体（会与真进程抢锁直接 exit 0）' }
+        $anchor = '    $proc = Get-CimInstance Win32_Processor'
+        if ($src2.IndexOf($anchor) -lt 0) { throw 'hwmon.ps1 第一轮采样的锚点变了' }
+        $src3 = $src2.Replace($anchor, ('    Start-Sleep -Seconds 6' + [char]13 + [char]10 + $anchor))
+        $proxy = Join-Path $tmp 'hwmon.ps1'
+        [IO.File]::WriteAllText($proxy, $src3, (New-Object Text.UTF8Encoding($true)))
+
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $psi.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + $proxy + '"'
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        [void]$psi.EnvironmentVariables.Remove('LOCALAPPDATA')
+        $psi.EnvironmentVariables['LOCALAPPDATA'] = $tmp
+        $child = [System.Diagnostics.Process]::Start($psi)
+
+        $hb = Join-Path $tmp 'DesktopPage\hwmon.hb'
+        $t0 = Get-Date
+        $found = $false
+        for ($i = 0; $i -lt 12; $i++) {
+            Start-Sleep -Milliseconds 300
+            if (Test-Path $hb) { $found = $true; break }
+        }
+        $elapsed = [math]::Round(((Get-Date) - $t0).TotalSeconds, 1)
+        if (-not $found) { throw ('hwmon 起 3.5 秒还没有心跳（第一轮被卡住 6 秒时进度巡检会把它当卡死杀掉）：elapsed=' + $elapsed + 's') }
+        if ($elapsed -gt 3.5) { throw ('hwmon 的启动心跳来得太晚：' + $elapsed + 's（应远早于第一轮采样跑完）') }
+        $dataWritten = @(Get-ChildItem -Path $tmp -Recurse -Filter 'hw-data.js' -ErrorAction SilentlyContinue).Count
+        if ($dataWritten -ne 0) { throw '沙箱里居然写出了 hw-data.js（说明第一轮没有被卡住，这条活体验的不是启动心跳）' }
+
+        # ---- 活体二：巡检面对「刚起的进程 + 上一次开机留下的心跳」必须放过 ----
+        $calls = Join-Path $tmp 'calls.txt'
+        [IO.File]::WriteAllText((Join-Path $tmp 'wxmon.ps1'), '# stub')
+        [IO.File]::WriteAllText((Join-Path $tmp 'hwmon.ps1'), '# stub')
+        $hpsi = New-Object System.Diagnostics.ProcessStartInfo
+        $hpsi.FileName = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $hpsi.Arguments = '-NoProfile -Command "Start-Sleep 30"'
+        $hpsi.UseShellExecute = $false
+        $hpsi.CreateNoWindow = $true
+        $helper = [System.Diagnostics.Process]::Start($hpsi)
+        Start-Sleep -Milliseconds 600
+
+        $wxHb = Join-Path $tmp 'wxmon.hb'
+        $wxPf = Join-Path $tmp 'wxmon.pid'
+        [IO.File]::WriteAllText($wxHb, 'ts=1')
+        [IO.File]::WriteAllText((Join-Path $tmp 'hwmon.hb'), 'ts=1')
+        [IO.File]::WriteAllText($wxPf, "$($helper.Id)")
+        [IO.File]::WriteAllText((Join-Path $tmp 'hwmon.pid'), "$($helper.Id)")
+        (Get-Item -LiteralPath $wxHb).LastWriteTime = (Get-Date).AddSeconds(-2000)
+        (Get-Item -LiteralPath (Join-Path $tmp 'hwmon.hb')).LastWriteTime = (Get-Date).AddSeconds(-2)
+
+        $head = @'
+$appDir = '__SAND__'
+$fakePid = __FAKE__
+$ErrorActionPreference = 'SilentlyContinue'
+function Log([string]$m) { [IO.File]::AppendAllText('__OUT__', 'log:' + $m + "`n") }
+function ReadPid([string]$p) { if (Test-Path -LiteralPath $p) { return $fakePid } return 0 }
+function ProcAlive([int]$q) { return ($q -eq $fakePid) }
+function StartHidden([string]$exe, [string[]]$argv) { [IO.File]::AppendAllText('__OUT__', 'start' + "`n") }
+'@ -replace '__SAND__', $tmp -replace '__OUT__', $calls -replace '__FAKE__', "$($helper.Id)"
+        $runner = [scriptblock]::Create($head + [char]10 + $seg)
+        [IO.File]::WriteAllText($calls, '')
+        & $runner
+        $c1 = [IO.File]::ReadAllText($calls)
+        if ($c1 -notmatch 'just started') { throw ('巡检没有认出「心跳比这个进程还老」（刚起的进程被当成卡死）：' + $c1) }
+        if ($c1 -match '(?m)^start$') { throw ('刚起的采样进程被重拉了（真机上就是每开机一次白杀一次）：' + $c1) }
+        if ($c1 -match 'hung') { throw ('刚起的采样进程被判成卡死：' + $c1) }
+    } finally {
+        if ($child -and -not $child.HasExited) { try { & taskkill.exe /PID $child.Id /T /F 2>&1 | Out-Null } catch { } }
+        if ($helper -and -not $helper.HasExited) { try { & taskkill.exe /PID $helper.Id /T /F 2>&1 | Out-Null } catch { } }
+        Start-Sleep -Milliseconds 400
+        try { [System.IO.Directory]::Delete($tmp, $true) } catch { }
+    }
+
+    'hwmon 启动即写心跳（第一轮被卡 6 秒时 0.6 秒就有心跳）+ 巡检对「心跳比进程还老」不再判卡死；杀路径与 300 秒口径都在（静态 + 两形态活体）'
+} -Hint '症状：每次开机/重启后 hwmon.log 里连着两条 start（第一条刚起来 4 秒就被巡检杀了）；看 ensure-all.log 有一行「hwmon hung (no heartbeat 42850s)」，而那个心跳是上一次开机留下的'

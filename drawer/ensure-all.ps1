@@ -321,23 +321,39 @@ foreach ($sp in $samplers) {
         StartHidden 'powershell.exe' $spArgs
         Log ('ensure: ' + $sp.name + ' missing (pid=' + $spPid + '), started')
     } elseif ($spAge -gt $sp.maxAge) {
-        # 心跳老了先复核再杀：机器刚从睡眠恢复时心跳本来就是旧的（写不出来），而 wxmon 一轮
-        # 300s —— 只看一次 mtime 会在唤醒后的窗口里误杀一个正在跑的采样进程（2026-11-25 的
-        # 「睡眠冻结计时」就是这么来的）。2 秒内 mtime 前进了 = 它还在转，记一行就放走。
-        $recheck = -1
-        for ($i = 0; $i -lt 3; $i++) {
-            Start-Sleep -Milliseconds 700
-            if (-not (Test-Path $sp.hbF)) { break }
-            $recheck = [int]((Get-Date) - (Get-Item $sp.hbF).LastWriteTime).TotalSeconds
-            if ($recheck -lt $spAge) { break }
-        }
-        if ($recheck -ge 0 -and $recheck -lt $spAge) {
-            Log ('ensure: ' + $sp.name + ' heartbeat refreshed (' + $spAge + 's -> ' + $recheck + 's), left alone')
+        # 心跳比进程本身还老 = 那份心跳是上一次开机 / 上一个实例留下的，不能算「这个进程不动」。
+        # 2026-12-05 12:21 实测：机器 12:20:09 开机，start-all 12:21:03 拉起 hwmon（pid 9296），
+        # 巡检 12:21:07 读到的是上一次开机留下的 hwmon.hb（age 42850s），复核 2.1 秒没等到刷新
+        # 就把这个刚起 4 秒的正常进程杀了重拉 —— hwmon.log 里 08 秒内连着两条 start。
+        # 判据只用「可证伪」的那一半：心跳比进程活得还久，就必然不是它写的。300 秒口径与
+        # verify.ps1 的「刚起 300 秒内只记 info」一致；进程本身够老时照旧复核 + 杀。
+        $spPidAge = -1
+        try {
+            $spProc = Get-Process -Id $spPid -ErrorAction Stop
+            if ($spProc) { $spPidAge = [int]((Get-Date) - $spProc.StartTime).TotalSeconds }
+        } catch { $spPidAge = -1 }
+        $spFromPrev = ($spPidAge -ge 0 -and $spPidAge -lt 300 -and $spAge -gt $spPidAge)
+        if ($spFromPrev) {
+            Log ('ensure: ' + $sp.name + ' just started (pid=' + $spPid + ' age=' + $spPidAge + 's), heartbeat ' + $spAge + 's predates it - left alone')
         } else {
-            & taskkill.exe /PID $spPid /T /F 2>&1 | Out-Null
-            Start-Sleep -Milliseconds 300
-            StartHidden 'powershell.exe' $spArgs
-            Log ('ensure: ' + $sp.name + ' hung (no heartbeat ' + $spAge + 's), killed pid=' + $spPid + ', restarted')
+            # 心跳老了先复核再杀：机器刚从睡眠恢复时心跳本来就是旧的（写不出来），而 wxmon 一轮
+            # 300s —— 只看一次 mtime 会在唤醒后的窗口里误杀一个正在跑的采样进程（2026-11-25 的
+            # 「睡眠冻结计时」就是这么来的）。2 秒内 mtime 前进了 = 它还在转，记一行就放走。
+            $recheck = -1
+            for ($i = 0; $i -lt 3; $i++) {
+                Start-Sleep -Milliseconds 700
+                if (-not (Test-Path $sp.hbF)) { break }
+                $recheck = [int]((Get-Date) - (Get-Item $sp.hbF).LastWriteTime).TotalSeconds
+                if ($recheck -lt $spAge) { break }
+            }
+            if ($recheck -ge 0 -and $recheck -lt $spAge) {
+                Log ('ensure: ' + $sp.name + ' heartbeat refreshed (' + $spAge + 's -> ' + $recheck + 's), left alone')
+            } else {
+                & taskkill.exe /PID $spPid /T /F 2>&1 | Out-Null
+                Start-Sleep -Milliseconds 300
+                StartHidden 'powershell.exe' $spArgs
+                Log ('ensure: ' + $sp.name + ' hung (no heartbeat ' + $spAge + 's), killed pid=' + $spPid + ', restarted')
+            }
         }
     }
 }

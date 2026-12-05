@@ -164,7 +164,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1 -Intrusive
 | RUN-014 | **`wxmon.hb` 心跳新鲜**：pid 只能证明进程还在，「进程在、循环不动」这台机器上真发生过两次（2026-11-24 冻 12 小时、11-25 睡眠后延迟两分半）。判据 = 心跳文件存在、内容是 `ts=<epoch毫秒>`、不晚于当前时间 120s 以上、mtime 距今 ≤900s（3 个周期）；机器恢复通电不足 900s 时只报数值不判红 |
 | RUN-015 | **`hwmon.hb` 心跳新鲜**：与 `RUN-014` 同构（2026-11-26 加）。`hwmon` 每 2 秒写一次 `hw-data.js`，卡住时硬件面板只是冻在最后一帧、pid 判活看不出来；判据 = 心跳文件存在、内容 `ts=<epoch毫秒>`、mtime 距今 ≤180s（2s × 90 轮，与 `ensure-all` 采样段的阈值一致），机器恢复通电不足 180s 时只报数不判红 |
 
-### 50-resilience · 健壮性与容量（27 条）
+### 50-resilience · 健壮性与容量（28 条）
 | 编号 | 查什么 |
 |---|---|
 | RES-001 | `wheel.log` / `dsh-run.log` **有 256KB 轮转**（查写入方代码里的阈值 + `FileMove`/`Move-Item` 改名，不只看尺寸）+ 未超 1MB |
@@ -194,6 +194,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1 -Intrusive
 | RES-025 | **天气取数失败要留痕（源挂了不许只剩一个不动的 `upd`）**：`wxmon.ps1` 的失败分支只把上次正文重写一遍并刷新 `ts`，姿势本身是对的（壁纸不会卡在旧值上），但它**一行日志都不写** —— 天气源挂三个小时，`wx-data.js` 的 mtime 每 300s 照旧前进，于是 `RES-009`、`verify.ps1` 的数据文件新鲜度、`wxmon.hb` 心跳全绿，屏幕上只有一个不再变化的 `upd`（与 11-24「进程活着但不动」、11-30「心跳新鲜但没写盘」同一族）。判据：①静态 —— 必须有 `weather: fetch failed` / `weather: recovered after` / `$weatherFailN++` / 限流（`TotalMinutes -ge N`），且这些日志必须在 `catch` 分支里（只在注释里写不算）；②活体 —— 把脚本拷进沙箱（互斥体加 `_SBX`、`LOCALAPPDATA` 与 `DSH_WALLPAPER` 指沙箱、**所有外网主机换成 `127.0.0.1:9`**），种一份 `wx-data.js`：必须留下失败日志、几秒内多轮只记 1 行（限流）、上次正文（`city` / `temp`）原样保留且 `ts` 前进（2026-12-01） |
 | RES-026 | **采样进程刚起时不许误报「心跳不存在」**：`wxmon` 启动要先定位（系统定位 8s + 反查 6s/8s + IP 三家，全失手 40 秒以上），而心跳原来只写在循环末尾 —— 这段窗口里 `verify.ps1` 判 `[FAIL] wxmon 不健康（心跳文件不存在）—— 自愈也没成功`（实测 2026-12-02 02:12，进程完全正常）；同时 `ensure-all` 的 `$spAge=-1` 让两个分支都不进（真卡死在首次定位里反而没人管）。判据：①静态 —— `Write-WxHb` 必须在**pid 落盘之后、`Resolve-Loc` 之前**被调用一次，且循环里还要继续刷（`Write-WxHb` ≥ 3 处）；`verify.ps1` 要认「刚起」（看 `StartTime`）且宽限有上界（300 秒），且该分支必须排在判 FAIL 之前；②活体 —— 沙箱里把 `Resolve-Loc` 换成 `Start-Sleep 25` 模拟慢启动，心跳必须 8 秒内出现；③活体 —— `verify.ps1 -InstallDir` 指向假安装目录：「pid 在、没有心跳」且进程刚起 → 只记 info；换成存在 600 秒以上的进程 → 仍然 FAIL（2026-12-02） |
 | RES-027 | **常驻日志按「改名」轮转，不原地截空**：`dsh-agent.log` / `agent-watch.log` / `ensure-all.log` 原来超 256KB 时是 `WriteAllText('')` 原地清空（而同系统的 `wheel.log` / `audit.log` / `hwmon.log` / `wxmon.log` / `dock-add-host.log` 早就都是改名成 `.1`）。实测代价：代理进程从 11-26 14:31 连续跑到 12-04（7.5 天），`dsh-agent.log` 里却只剩 12-03 22:15 起的 3.8 小时（97KB / 1269 行）—— 每约 10 小时被静默抹一次且不留 `.1`，「昨晚三点它为什么重启」已经无从查起。判据：①静态 —— 三处都必须有 `Move-Item … '.1' -Force -ErrorAction Stop`，且剥掉注释后不许再出现 `WriteAllText(<日志变量>, '')`；②活体（函数级，三份各跑一遍）—— 300KB 老日志 + 写一条 → 老内容进 `.1`、主文件只留新那一行；占住 `.1`（只读句柄）→ 改名失败但历史必须原样留着（不许截空）；放开句柄再写 → 必须当场轮转（说明失败后会重试，不是永久哑火）（2026-12-04） |
+| RES-028 | **采样进程刚起时不许把「上一次开机留下的心跳」当卡死**：`ensure-all` 的采样段只看 `$spAge > maxAge` 就杀，而 `.hb` 是跨开机存在的文件 —— 2026-12-05 12:21 实测：机器 12:20:09 开机，`start-all` 12:21:03 拉起 hwmon（pid 9296），巡检 12:21:07 读到的 `hwmon.hb` 还是上一次开机那份（age 42850s），复核 2.1 秒没等到刷新就把这个**刚起 4 秒**的正常进程杀了重拉（`hwmon.log` 里 08 秒内连着两条 `start`）—— 它只是第一轮采样还没跑完（`Get-CimInstance` + CPU 计数器 + `nvidia-smi`，冷启动 3~10 秒）。判据：①静态 —— `hwmon.ps1` 必须有 `Write-HwHb` 且在第一轮采样（`$proc = Get-CimInstance Win32_Processor`）**之前**先调一次，心跳写入只许一处、且仍是 tmp + `Move-Item`；②静态 —— 采样段必须有「`$spPidAge` < 300 且 `$spAge > $spPidAge`」这条**可证伪**的宽限（心跳比进程活得还久 ⇒ 那份心跳必然不是它写的），且宽限要写在 `taskkill` 之前、定点杀不许被删；③活体 —— 沙箱里把 hwmon 第一轮卡住 6 秒，启动心跳仍必须 3.5 秒内出现（实测 0.6s）；④活体 —— 巡检段对着「真实刚起的进程 + 2000s 前的心跳」必须只记 `just started … left alone`、零重拉（2026-12-05） |
 
 ### 60-data · 数据完整性（9 条）
 | 编号 | 查什么 |
@@ -208,7 +209,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1 -Intrusive
 | DAT-008 | **待办生成物整份替换**：`SyncTodoFile` 不许「先 `FileDelete(TODO_JS)` 再 `FileAppend`」（删成功后有「文件不存在」空窗，壁纸 10 秒热加载会读到空面板；删失败则追加在旧内容后面，每次同步再叠一份 `__TODO_TS`，只增不减且 `node --check` 照样过）；必须走 `WriteFileAtomic`（tmp + `FileMove`，`UTF-8-RAW` 与代理侧一致）。活体看真实 `todo-data.js` 是否只有 1 份定义（2026-11-10 修） |
 | DAT-009 | **图标重建失败时不毁旧图标**：在临时副本上把 `Add-Type` 换成必抛异常，验证「非 0 退出 + 旧图标原样保留 + `icons.new-*` 暂存目录清理干净 + stderr 有 `add-type` 提示」。判据用 `ProcessStartInfo` 起子进程（本机 PS 5.1 的 `Start-Process -RedirectStandard*` 有 bug，会以「测试手法坏了」的形状假红，2026-11-15 修） |
 
-合计 110 条。
+合计 111 条。
 
 ---
 
@@ -258,6 +259,7 @@ Test-Case XXX-002 '分类' '需要人工判断的' low {
 - **RES-024 会起一个沙箱 `powershell` 子进程**（`%TEMP%\dsh_hwwrite_*`：`hwmon.ps1` 副本 + 假壁纸目录 + 假 `LOCALAPPDATA`），跑 3~20 秒后自己杀掉并删目录；互斥体带 `_SANDBOX` 后缀，**不会碰真实采样进程**，也不会写真实 `hw-data.js`。它只在沙箱目录里读写。
 - **`RES-025` 同样会起一个沙箱 `powershell` 子进程**（`%TEMP%\dsh_wxfail_*`：`wxmon.ps1` 副本 + 假壁纸目录 + 假 `LOCALAPPDATA`），不同之处是它把**所有外网主机都换成 `127.0.0.1:9`**（必然连不上），所以除建进程外不产生任何出网请求；互斥体带 `_SBX` 后缀、`wx-data.js` 只写沙箱目录，跑完自己杀掉进程并删目录 —— **不会碰真实 wxmon，也不会写真实 `wx-data.js`**。它要跑 10~30 秒（等第一行失败日志），是全套里第二慢的一条。
 - **`RES-026` 会起两个沙箱子进程**（`%TEMP%\dsh_hbearly_*`：跑一份「`Resolve-Loc` 已被换成 `Start-Sleep 25`」的 `wxmon.ps1` 副本，互斥体带 `_HB` 后缀；`%TEMP%\dsh_vfyhb_*`：给 `verify.ps1 -InstallDir` 用的假安装目录，另配一个 `Start-Sleep 120` 的桩进程冒充「刚起的采样」），跑 3~8 秒后自己杀掉并删目录 —— **不碰真实 wxmon，也不写真实 `wx-data.js`**。
+- **`RES-028` 也会起两个沙箱子进程**（`%TEMP%\dsh_hwhb_*`：一份「第一轮采样被 `Start-Sleep 6` 卡住」的 `hwmon.ps1` 副本，互斥体带 `_sbx` 后缀、`LOCALAPPDATA` 指沙箱；另起一个 `Start-Sleep 30` 的桩进程冒充「刚起的采样」），跑 2~5 秒后自己杀掉并删目录 —— **不碰真实 hwmon，也不写真实 `hw-data.js`**。
 - **用例里绝对不要用 `/summon.gif` 造测试数据**：那条路由只认 `d=1|hide`，其余一切（包括 `d=diag`）都会写成 `show` —— 深夜跑测试会把抽屉弹到用户脸上（2026-11-09 踩过，改成直接写 `summon.cmd` 文件）。
 - **`STA-022` 只校验仓库里的 `drawer\ensure-all.ps1`**：游戏守卫本体（`SessionGuard.exe` / `.ini`）装在 `%LOCALAPPDATA%\SessionGuard\`、**不在本仓库**，所以这条只咬「守卫联动代码还在不在、判据对不对」，不检查守卫本身是否在跑 —— 换了台没装守卫的机器它照样绿（那是对的：没守卫就该正常补抽屉）。守卫**运行时**状态看 `verify.ps1` 的「游戏守卫（库外进程）」段：进程 + 心跳两项，给了 10 分钟宽限（`ensure-all` 每 2 分钟自愈，按秒判会假红）。
 - **AHK 不能靠 `/validate` 证明没问题**：本机 `AutoHotkey64.exe /validate <script>` 返回 exit=0 且无任何输出（既不是 Syntax OK，也不是失败），所以别把它当验收。 `DesktopPage.ahk` 只查编码、函数定义位置、原子写模式这些静态特征；**改完仍要重启抽屉看 `wheel.log` / `audit.log` 里动作对不对**。`RUN-011` 只能证明"主循环还在转"。滚轮判定层可脚本化验证：`summon.cmd` 写 `classify=<hwnd>`，壁纸页 WebView2 的 RenderWidgetHost 应回 `desk=1`（root=Progman），Chrome 的应回 `desk=0`。
