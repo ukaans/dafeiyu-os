@@ -390,3 +390,85 @@ Test-Case RUN-015 '运行时' 'hwmon 心跳新鲜（进程在且循环在转）'
     try { $pidTxt = ([System.IO.File]::ReadAllText((Join-Path $inst 'hwmon.pid'))).Trim() } catch { }
     ('心跳 ' + $age + 's 前（阈值 ' + $limit + 's）；pid=' + $pidTxt)
 } -Hint '红了先看 hwmon.pid 的进程在不在、hwmon.ps1 里那段心跳写没写；ensure-all 每 2 分钟按 180s 判一次并定点重拉'
+
+# ---------------------------------------------------------------- 启动路径唯一
+# 2026-12-06：本机每次开机，启动链与抽屉都各跑了两遍。来源不是仓库里的代码，而是三条
+# 历史自启项（都在 install.ps1 / uninstall.ps1 的管理范围之外，仓库里 grep 不到）：
+#   ① HKCU\…\Run\DesktopPage   = AutoHotkey64.exe "DesktopPage.ahk"  → explorer 直拉抽屉，
+#      绕过启动链「等 explorer 就绪 / 按顺序拉起」那两步；实测 AHK pid 25824 的父进程就是 explorer.exe
+#   ② HKCU\…\Run\SessionGuard  = SessionGuard.exe                    → 守卫根本没有对应的计划任务
+#      （项目地图 §2 一直写「由计划任务（登录）拉起」），卸载后它照样自启
+#   ③ 启动文件夹\DesktopPage.vbs → wscript start-all.vbs             → 整条启动链再跑一遍
+# 证据（本机）：start-all.log 每次开机两轮（12-06 21:03:25 / 21:06:51、12-05 3 分钟两轮、
+#   11-26 1.7 分钟两轮）；wheel.log 每次开机两条 startup（21:03 state=unknown / 21:05 state=hidden）；
+#   启动链的抽屉段同一时刻还自己拉了一份（21:03:42 落「drawer: alive」= 走的是「我拉起来的」分支）。
+# 后果：抽屉在登录后 2 分钟被 #SingleInstance Force 顶掉重建一次（§8-32 的「两份并存」形态），
+#   111 个图标白重算一遍；两边交替 announce 时滚轮可能落到旧 hwnd。
+# 这里只报 warn：删掉它们属于「改用户自启配置」，按铁律需人确认，用例不做任何删除。
+Test-Case RUN-016 '运行时健康' '启动路径唯一：机器上没有绕过启动链的第二条自启' low {
+    $inst = Get-DshInstall
+    $bad = @()
+
+    # ① + ② 注册表 Run 键：本系统的进程不该由 explorer 直接拉起
+    foreach ($h in @(
+            @('HKCU', 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'),
+            @('HKLM', 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Run'),
+            @('HKLM32', 'HKLM:\Software\Wow6432Node\Microsoft\Windows\CurrentVersion\Run'))) {
+        if (-not (Test-Path -LiteralPath $h[1])) { continue }
+        $k = Get-Item -LiteralPath $h[1]
+        foreach ($n in @($k.GetValueNames())) {
+            $v = [string]$k.GetValue($n, '', 'DoNotExpandEnvironmentNames')
+            if ($v -match '(?i)DesktopPage\.ahk|DesktopPage\\AutoHotkey64\.exe|SessionGuard\.exe') {
+                $bad += ('注册表 ' + $h[0] + '\Run\' + $n + '（' + $v + '）')
+            }
+        }
+    }
+
+    # ③ 启动文件夹里调用启动链的脚本（.vbs 可能是 UTF-16，也可能像本机这样是无 BOM 的 UTF-8）
+    $startupDir = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Startup'
+    if (Test-Path -LiteralPath $startupDir) {
+        foreach ($f in @(Get-ChildItem -LiteralPath $startupDir -File -ErrorAction SilentlyContinue)) {
+            if ($f.Extension -notin @('.vbs', '.cmd', '.bat', '.ps1')) { continue }
+            $txt = ''
+            try {
+                $b = [System.IO.File]::ReadAllBytes($f.FullName)
+                $txt = if ($b.Length -ge 2 -and $b[0] -eq 0xFF -and $b[1] -eq 0xFE) { [System.Text.Encoding]::Unicode.GetString($b) } else { [System.Text.Encoding]::UTF8.GetString($b) }
+                $txt = $txt.TrimStart([char]0xFEFF)
+            } catch { }
+            if ($txt -match '(?i)start-all\.vbs|DesktopPage\.ahk|AutoHotkey64\.exe') {
+                $bad += ('启动文件夹 ' + $f.Name + '（调用启动链）')
+            }
+        }
+    }
+
+    # 补充证据：开机后 10 分钟内启动链跑了两轮 = 有人在计划任务之外又跑了一遍
+    $log = Join-Path $inst 'start-all.log'
+    if (Test-Path -LiteralPath $log) {
+        $b = [System.IO.File]::ReadAllBytes($log)
+        $txt = if ($b.Length -ge 2 -and $b[0] -eq 0xFF -and $b[1] -eq 0xFE) { [System.Text.Encoding]::Unicode.GetString($b) } else { [System.Text.Encoding]::UTF8.GetString($b) }
+        $txt = $txt.TrimStart([char]0xFEFF)
+        # UTF-16 的 BOM（U+FEFF）会挂在第一行头上，不剥掉的话「第一行正好是轮次行」会被 ^ 锚点漏掉（沙箱首跑就抓到了）
+        $boot = $null
+        try { $boot = (Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime } catch { }
+        $rounds = @()
+        foreach ($line in ($txt -split [string][char]10)) {
+            $m = [regex]::Match($line, '^(\d{4})-(\d{1,2})-(\d{1,2})\s+(\d{1,2}):(\d{2}):(\d{2})\s+start: appDir=')
+            if (-not $m.Success) { continue }
+            try {
+                $rounds += , (New-Object DateTime ([int]$m.Groups[1].Value), ([int]$m.Groups[2].Value), ([int]$m.Groups[3].Value),
+                    ([int]$m.Groups[4].Value), ([int]$m.Groups[5].Value), ([int]$m.Groups[6].Value))
+            } catch { }
+        }
+        if ($boot -and $rounds.Count -ge 2) {
+            $after = @($rounds | Where-Object { $_ -ge $boot.AddSeconds(-30) -and $_ -le $boot.AddSeconds(600) })
+            if ($after.Count -ge 2) {
+                $bad += ('开机后 10 分钟内启动链跑了 ' + $after.Count + ' 轮（' + (($after | ForEach-Object { $_.ToString('HH:mm:ss') }) -join ' / ') + '）')
+            }
+        }
+    }
+
+    if ($bad.Count -gt 0) {
+        return @{ Status = 'warn'; Detail = ('有 ' + $bad.Count + ' 条绕过启动链的自启路径：' + ($bad -join '；') + ' —— 需人确认后再删') }
+    }
+    ('Run 键 / 启动文件夹里没有本系统的第二自启项，开机后启动链也只跑了一轮')
+} -Hint '这是「改用户自启配置」，需人确认：删 Run 键 DesktopPage 与 SessionGuard、把启动文件夹的 DesktopPage.vbs 移走（不要直接删，先备份）。删前确认 guard 有别的拉起路径（目前只有 ensure-all 2 分钟自愈），详见项目地图 §8-46'

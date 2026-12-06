@@ -145,7 +145,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1 -Intrusive
 | SEC-007 | 4 份日志里没有 `sk-` 密钥明文 |
 | SEC-008 | 待办正文换行不能注入多行 —— 用**隔离实例**验（临时目录 + 独立端口 + 独立 `LOCALAPPDATA`），不写真实 `todo.txt`，因此 Safe 模式也会跑 |
 
-### 40-runtime · 运行时健康（15 条）
+### 40-runtime · 运行时健康（16 条）
 | 编号 | 查什么 |
 |---|---|
 | RUN-001 | 抽屉 / 代理 / 看门狗 / Lively 存活，且抽屉只有 1 个实例 |
@@ -163,6 +163,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1 -Intrusive
 | RUN-013 | **`/log.js` 会话正文通道**：`window.__DSH_LOG="…"` 前缀、≤60000 字符（超了单线程代理会排队）、`Content-Type` 是 `application/javascript`；日志为空时 `sig` 尚未生成属正常 |
 | RUN-014 | **`wxmon.hb` 心跳新鲜**：pid 只能证明进程还在，「进程在、循环不动」这台机器上真发生过两次（2026-11-24 冻 12 小时、11-25 睡眠后延迟两分半）。判据 = 心跳文件存在、内容是 `ts=<epoch毫秒>`、不晚于当前时间 120s 以上、mtime 距今 ≤900s（3 个周期）；机器恢复通电不足 900s 时只报数值不判红 |
 | RUN-015 | **`hwmon.hb` 心跳新鲜**：与 `RUN-014` 同构（2026-11-26 加）。`hwmon` 每 2 秒写一次 `hw-data.js`，卡住时硬件面板只是冻在最后一帧、pid 判活看不出来；判据 = 心跳文件存在、内容 `ts=<epoch毫秒>`、mtime 距今 ≤180s（2s × 90 轮，与 `ensure-all` 采样段的阈值一致），机器恢复通电不足 180s 时只报数不判红 |
+| RUN-016 | **启动路径唯一**：本系统的进程不许被 `install.ps1` 之外的第二条自启路径拉起。三组取证：①`HKCU/HKLM/HKLM32` 的 `Run` 键里有没有值指向 `DesktopPage.ahk` / `DesktopPage\AutoHotkey64.exe` / `SessionGuard.exe`（本机实测三条遗留项，抽屉的父进程直接是 `explorer.exe`）；②启动文件夹里有没有 `.vbs/.cmd/.bat/.ps1` 调用 `start-all.vbs`（本机 `DesktopPage.vbs` 每次登录把整条链再跑一遍）；③`start-all.log` 里开机后 10 分钟内是否出现两轮 `start: appDir=`。命中只报 `warn`（删自启项属「改用户自启配置」，按铁律需人确认），挂 §8-46（2026-12-06） |
 
 ### 50-resilience · 健壮性与容量（28 条）
 | 编号 | 查什么 |
@@ -209,7 +210,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1 -Intrusive
 | DAT-008 | **待办生成物整份替换**：`SyncTodoFile` 不许「先 `FileDelete(TODO_JS)` 再 `FileAppend`」（删成功后有「文件不存在」空窗，壁纸 10 秒热加载会读到空面板；删失败则追加在旧内容后面，每次同步再叠一份 `__TODO_TS`，只增不减且 `node --check` 照样过）；必须走 `WriteFileAtomic`（tmp + `FileMove`，`UTF-8-RAW` 与代理侧一致）。活体看真实 `todo-data.js` 是否只有 1 份定义（2026-11-10 修） |
 | DAT-009 | **图标重建失败时不毁旧图标**：在临时副本上把 `Add-Type` 换成必抛异常，验证「非 0 退出 + 旧图标原样保留 + `icons.new-*` 暂存目录清理干净 + stderr 有 `add-type` 提示」。判据用 `ProcessStartInfo` 起子进程（本机 PS 5.1 的 `Start-Process -RedirectStandard*` 有 bug，会以「测试手法坏了」的形状假红，2026-11-15 修） |
 
-合计 111 条。
+合计 112 条。
 
 ---
 
