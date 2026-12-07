@@ -165,7 +165,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1 -Intrusive
 | RUN-015 | **`hwmon.hb` 心跳新鲜**：与 `RUN-014` 同构（2026-11-26 加）。`hwmon` 每 2 秒写一次 `hw-data.js`，卡住时硬件面板只是冻在最后一帧、pid 判活看不出来；判据 = 心跳文件存在、内容 `ts=<epoch毫秒>`、mtime 距今 ≤180s（2s × 90 轮，与 `ensure-all` 采样段的阈值一致），机器恢复通电不足 180s 时只报数不判红 |
 | RUN-016 | **启动路径唯一**：本系统的进程不许被 `install.ps1` 之外的第二条自启路径拉起。三组取证：①`HKCU/HKLM/HKLM32` 的 `Run` 键里有没有值指向 `DesktopPage.ahk` / `DesktopPage\AutoHotkey64.exe` / `SessionGuard.exe`（本机实测三条遗留项，抽屉的父进程直接是 `explorer.exe`）；②启动文件夹里有没有 `.vbs/.cmd/.bat/.ps1` 调用 `start-all.vbs`（本机 `DesktopPage.vbs` 每次登录把整条链再跑一遍）；③`start-all.log` 里开机后 10 分钟内是否出现两轮 `start: appDir=`。命中只报 `warn`（删自启项属「改用户自启配置」，按铁律需人确认），挂 §8-46（2026-12-06） |
 
-### 50-resilience · 健壮性与容量（28 条）
+### 50-resilience · 健壮性与容量（29 条）
 | 编号 | 查什么 |
 |---|---|
 | RES-001 | `wheel.log` / `dsh-run.log` **有 256KB 轮转**（查写入方代码里的阈值 + `FileMove`/`Move-Item` 改名，不只看尺寸）+ 未超 1MB |
@@ -196,6 +196,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1 -Intrusive
 | RES-026 | **采样进程刚起时不许误报「心跳不存在」**：`wxmon` 启动要先定位（系统定位 8s + 反查 6s/8s + IP 三家，全失手 40 秒以上），而心跳原来只写在循环末尾 —— 这段窗口里 `verify.ps1` 判 `[FAIL] wxmon 不健康（心跳文件不存在）—— 自愈也没成功`（实测 2026-12-02 02:12，进程完全正常）；同时 `ensure-all` 的 `$spAge=-1` 让两个分支都不进（真卡死在首次定位里反而没人管）。判据：①静态 —— `Write-WxHb` 必须在**pid 落盘之后、`Resolve-Loc` 之前**被调用一次，且循环里还要继续刷（`Write-WxHb` ≥ 3 处）；`verify.ps1` 要认「刚起」（看 `StartTime`）且宽限有上界（300 秒），且该分支必须排在判 FAIL 之前；②活体 —— 沙箱里把 `Resolve-Loc` 换成 `Start-Sleep 25` 模拟慢启动，心跳必须 8 秒内出现；③活体 —— `verify.ps1 -InstallDir` 指向假安装目录：「pid 在、没有心跳」且进程刚起 → 只记 info；换成存在 600 秒以上的进程 → 仍然 FAIL（2026-12-02） |
 | RES-027 | **常驻日志按「改名」轮转，不原地截空**：`dsh-agent.log` / `agent-watch.log` / `ensure-all.log` 原来超 256KB 时是 `WriteAllText('')` 原地清空（而同系统的 `wheel.log` / `audit.log` / `hwmon.log` / `wxmon.log` / `dock-add-host.log` 早就都是改名成 `.1`）。实测代价：代理进程从 11-26 14:31 连续跑到 12-04（7.5 天），`dsh-agent.log` 里却只剩 12-03 22:15 起的 3.8 小时（97KB / 1269 行）—— 每约 10 小时被静默抹一次且不留 `.1`，「昨晚三点它为什么重启」已经无从查起。判据：①静态 —— 三处都必须有 `Move-Item … '.1' -Force -ErrorAction Stop`，且剥掉注释后不许再出现 `WriteAllText(<日志变量>, '')`；②活体（函数级，三份各跑一遍）—— 300KB 老日志 + 写一条 → 老内容进 `.1`、主文件只留新那一行；占住 `.1`（只读句柄）→ 改名失败但历史必须原样留着（不许截空）；放开句柄再写 → 必须当场轮转（说明失败后会重试，不是永久哑火）（2026-12-04） |
 | RES-028 | **采样进程刚起时不许把「上一次开机留下的心跳」当卡死**：`ensure-all` 的采样段只看 `$spAge > maxAge` 就杀，而 `.hb` 是跨开机存在的文件 —— 2026-12-05 12:21 实测：机器 12:20:09 开机，`start-all` 12:21:03 拉起 hwmon（pid 9296），巡检 12:21:07 读到的 `hwmon.hb` 还是上一次开机那份（age 42850s），复核 2.1 秒没等到刷新就把这个**刚起 4 秒**的正常进程杀了重拉（`hwmon.log` 里 08 秒内连着两条 `start`）—— 它只是第一轮采样还没跑完（`Get-CimInstance` + CPU 计数器 + `nvidia-smi`，冷启动 3~10 秒）。判据：①静态 —— `hwmon.ps1` 必须有 `Write-HwHb` 且在第一轮采样（`$proc = Get-CimInstance Win32_Processor`）**之前**先调一次，心跳写入只许一处、且仍是 tmp + `Move-Item`；②静态 —— 采样段必须有「`$spPidAge` < 300 且 `$spAge > $spPidAge`」这条**可证伪**的宽限（心跳比进程活得还久 ⇒ 那份心跳必然不是它写的），且宽限要写在 `taskkill` 之前、定点杀不许被删；③活体 —— 沙箱里把 hwmon 第一轮卡住 6 秒，启动心跳仍必须 3.5 秒内出现（实测 0.6s）；④活体 —— 巡检段对着「真实刚起的进程 + 2000s 前的心跳」必须只记 `just started … left alone`、零重拉（2026-12-05） |
+| RES-029 | **睡眠唤醒后不许白杀采样进程、自检也不许因此假红**：`ensure-all` 的采样段判 `$spAge > maxAge` 就杀，而机器睡多久心跳就停多久；12-05 加的 `$spFromPrev`（心跳比进程还老 ⇒ 必然是上一次开机留下的）只管「刚开机」，唤醒时进程与心跳一样老、判不到 —— 2026-12-07 实测：机器 13:27:36 从睡眠恢复（`Power-Troubleshooter Id=1`），`13:27:45` 巡检就落 `wxmon hung (no heartbeat 54746s), killed pid=13844, restarted`（54746 秒正是这一觉的长度），唤醒后 wxmon 要重跑首次定位（最长 40 秒），面板空窗；同一时刻人跑 `verify.ps1` 也报「自愈也没成功」—— 它的宽限看 `LastBootUpTime`，而那个数只记开机、不记唤醒（当时 59471 秒，早过 900 秒）。判据：①静态 —— `ensure-all` 必须有 `Get-ResumeAgeSec`（读 `Power-Troubleshooter Id=1` 与 `Kernel-Power Id=107`），采样段必须有「`$spWakeAge` < 600 且 `$spAge > $spWakeAge`」这条**可证伪**的宽限（心跳年龄比「距上次唤醒」还大 ⇒ 它必然写在机器醒来之前），且写在 `taskkill` 之前、定点杀不许被删；②静态 —— `verify.ps1` 的宽限必须用 `$awakeAge`（min(开机时长, 距上次唤醒)）而不是 `$bootAge`；③活体 —— 沙箱里把「距上次唤醒」注入成 30 秒、心跳 20000 秒前：只许记 `predates the wake … left alone`、零重拉；注入成 5000 秒（超出 600 秒窗口）则必须不再放过（证明这条宽限有边界，不是常开）（2026-12-07） |
 
 ### 60-data · 数据完整性（9 条）
 | 编号 | 查什么 |
@@ -210,7 +211,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1 -Intrusive
 | DAT-008 | **待办生成物整份替换**：`SyncTodoFile` 不许「先 `FileDelete(TODO_JS)` 再 `FileAppend`」（删成功后有「文件不存在」空窗，壁纸 10 秒热加载会读到空面板；删失败则追加在旧内容后面，每次同步再叠一份 `__TODO_TS`，只增不减且 `node --check` 照样过）；必须走 `WriteFileAtomic`（tmp + `FileMove`，`UTF-8-RAW` 与代理侧一致）。活体看真实 `todo-data.js` 是否只有 1 份定义（2026-11-10 修） |
 | DAT-009 | **图标重建失败时不毁旧图标**：在临时副本上把 `Add-Type` 换成必抛异常，验证「非 0 退出 + 旧图标原样保留 + `icons.new-*` 暂存目录清理干净 + stderr 有 `add-type` 提示」。判据用 `ProcessStartInfo` 起子进程（本机 PS 5.1 的 `Start-Process -RedirectStandard*` 有 bug，会以「测试手法坏了」的形状假红，2026-11-15 修） |
 
-合计 112 条。
+合计 113 条。
 
 ---
 

@@ -126,14 +126,37 @@ Write-Host "== 采样进程（hwmon / wxmon）"
 # 写盘失败分支原来都是 catch { }（目录被换掉 / 权限变了 / 文件被占住），那种时候心跳照旧新鲜、
 # 面板却冻住 —— 所以单独看一眼壁纸目录里那份数据文件的 mtime。两个脚本现在也会把写盘失败记进
 # 自己的日志（hwmon.log / wxmon.log），红了先看那里的 write failed 行。
-# 宽限两档：
-#   ① 机器开机不足 900 秒 → 只记 info。睡眠会冻结 Start-Sleep 的计时（2026-11-25 实测：
-#      醒来后还要把剩余 300 秒睡完），刚唤醒时心跳必然很老，按秒判是假红制造机。
-#   ② 心跳过期但不超过「阈值 + 900 秒」→ 只记 info。ensure-all 每 2 分钟一轮，会「心跳老化
+# 宽限三档（2026-12-07 从两档改成三档）：
+#   ① 数据文件存在、但它的年龄比「机器清醒多久」还大 → 写在睡/开机之前，不能算「现在不动」→ info。
+#      这一档是给睡眠唤醒的：机器睡多久心跳就停多久（2026-12-07 实测心跳 54746 秒 = 睡了 15.5 小时），
+#      而唤醒后采样进程 5 秒内就进下一轮、那一轮还要先把定位/天气跑完（本机全失手 40 秒以上）。
+#      必须带「比清醒时长还老」这一条可证伪的判据 —— 只看「清醒不足 900 秒」会把唤醒后真卡死、
+#      以及「心跳文件根本不存在」也一起遮掉（RES-026 咬住的正是后者）。
+#   ② 心跳与数据文件都还没有、且机器清醒不足 900 秒 → info（刚装 / 刚开机，一回合还没跑完）。
+#   ③ 心跳过期但不超过「阈值 + 900 秒」→ info。ensure-all 每 2 分钟一轮，会「心跳老化
 #      → 复核 → 定点杀 → 当场重拉」，刚过期的那一刻正是它在干活的时候。
-# 超过两档才 FAIL：那时自愈也已经失败了（与游戏守卫那段同一个理由）。
+# 三档都不中才 FAIL：那时自愈也已经失败了（与游戏守卫那段同一个理由）。
+# 「开机多久」不等于「清醒多久」：睡眠唤醒不重置 LastBootUpTime（2026-12-07 实测 12-06 21:02 开机、
+# 12-07 13:27:36 从睡眠恢复，开机时长 59471 秒，而机器只醒了 9 秒）→ 唤醒后人跑自检，第一档宽限
+# 根本不会触发，报的是「自愈也没成功」的假红。清醒时长取「开机时长」与「距上次唤醒」里更小的那个。
 $bootAge = -1
 try { $bootAge = [int]((Get-Date) - (Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime).TotalSeconds } catch { $bootAge = -1 }
+$wakeAge = -1
+try {
+    $nowW = Get-Date
+    foreach ($evq in @(
+            @{ Provider = 'Microsoft-Windows-Power-Troubleshooter'; Id = 1 },
+            @{ Provider = 'Microsoft-Windows-Kernel-Power'; Id = 107 }
+        )) {
+        $evs = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = $evq.Provider; Id = $evq.Id } -MaxEvents 1 -ErrorAction Stop)
+        if ($evs.Count -gt 0 -and $evs[0].TimeCreated) {
+            $evAge = [int]($nowW - $evs[0].TimeCreated).TotalSeconds
+            if ($evAge -ge 0 -and ($wakeAge -lt 0 -or $evAge -lt $wakeAge)) { $wakeAge = $evAge }
+        }
+    }
+} catch { }
+$awakeAge = $bootAge
+if ($wakeAge -ge 0 -and ($awakeAge -lt 0 -or $wakeAge -lt $awakeAge)) { $awakeAge = $wakeAge }
 
 # 壁纸目录：与 hwmon.ps1 / wxmon.ps1 的 Resolve-WallpaperDir 同一套优先级
 # （DSH_WALLPAPER → Lively 的 WallpaperLayout.json → 含 dsh.js 的最新副本）。
@@ -217,8 +240,12 @@ foreach ($smp in @(
     $hintTail = ''
     if (-not $dataOk) { $hintTail = '；看 ' + $nm + '.log 的 write failed 行' }
     $staleAge = if ($dataOk) { $age } else { $dAge }
-    if ($bootAge -ge 0 -and $bootAge -le 900) {
-        Info ($nm + " 不健康（" + $why + "），但机器开机才 " + $bootAge + " 秒 —— 唤醒 / 刚启动期间正常，等 ensure-all 拉" + $hintTail)
+    $wokeStale = ($awakeAge -ge 0 -and $awakeAge -le 900 -and $staleAge -ge 0 -and $staleAge -gt $awakeAge)
+    $noEvidence = ($age -lt 0 -and $dAge -lt 0)
+    if ($wokeStale) {
+        Info ($nm + " 不健康（" + $why + "），但这份数据比机器醒着的时间还老（清醒 " + $awakeAge + " 秒 = 开机 " + $bootAge + "s / 距上次唤醒 " + $wakeAge + "s）—— 写在睡之前，等 ensure-all 拉" + $hintTail)
+    } elseif ($noEvidence -and $awakeAge -ge 0 -and $awakeAge -le 900) {
+        Info ($nm + " 不健康（" + $why + "），但机器清醒才 " + $awakeAge + " 秒且一回合还没跑完 —— 唤醒 / 刚启动期间正常，等 ensure-all 拉" + $hintTail)
     } elseif ($staleAge -ge 0 -and $staleAge -le ($lim + 900)) {
         Info ($nm + " 不健康（" + $why + "），仍在恢复宽限内（ensure-all 每 2 分钟补一次）" + $hintTail)
     } else {

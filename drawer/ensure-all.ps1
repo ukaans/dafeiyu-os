@@ -58,6 +58,28 @@ function TestPort([int]$p, [int]$ms) {
     } catch { return $false } finally { try { $c.Close() } catch { } }
 }
 
+function Get-ResumeAgeSec {
+    # 距上一次「从睡眠 / 休眠恢复」过了多少秒；-1 = 查不到（没有事件日志权限，或这台机器从没睡过）。
+    # 为什么要单独有这个：LastBootUpTime 只记开机、不记唤醒 —— 2026-12-07 实测 12-06 21:02 开机、
+    # 12-07 13:27:36 从睡眠恢复（Power-Troubleshooter Id=1），此刻「开机多久」已经 59471 秒，而机器
+    # 其实刚醒 9 秒；巡检就在这 9 秒里把 wxmon 杀了（心跳 54746 秒 = 它睡了多久）。两个来源取更新的
+    # 那个：Power-Troubleshooter Id=1（睡眠唤醒）/ Kernel-Power Id=107（恢复）。
+    $now = Get-Date
+    $t = $null
+    try {
+        $e1 = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Power-Troubleshooter'; Id = 1 } -MaxEvents 3 -ErrorAction Stop | Sort-Object TimeCreated -Descending)
+        if ($e1.Count -gt 0 -and $e1[0].TimeCreated) { $t = $e1[0].TimeCreated }
+    } catch { }
+    try {
+        $e2 = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Kernel-Power'; Id = 107 } -MaxEvents 3 -ErrorAction Stop | Sort-Object TimeCreated -Descending)
+        if ($e2.Count -gt 0 -and $e2[0].TimeCreated) { if (-not $t -or $e2[0].TimeCreated -gt $t) { $t = $e2[0].TimeCreated } }
+    } catch { }
+    if (-not $t) { return -1 }
+    $sec = [int]($now - $t).TotalSeconds
+    if ($sec -lt 0) { return 0 }
+    return $sec
+}
+
 function StartHidden([string]$exe, [string[]]$argv) {
     # 起一个完全没有控制台的进程（等价于 cmd /c start 的 CreateProcess 效果，但绝不带控制台窗口）。
     # 为什么不用 cmd /c start + -WindowStyle Hidden：这台机器的默认终端是 Windows Terminal，
@@ -311,6 +333,9 @@ $samplers = @(
     @{ name = 'wxmon'; script = (Join-Path $appDir 'wxmon.ps1'); pidF = (Join-Path $appDir 'wxmon.pid'); hbF = (Join-Path $appDir 'wxmon.hb'); maxAge = 900 },
     @{ name = 'hwmon'; script = (Join-Path $appDir 'hwmon.ps1'); pidF = (Join-Path $appDir 'hwmon.pid'); hbF = (Join-Path $appDir 'hwmon.hb'); maxAge = 180 }
 )
+# 唤醒年龄只在「有采样进程看起来卡死」时才去查（Get-WinEvent 要几百毫秒，不能每轮都查）。
+$spWakeAge = -1
+$spWakeAgeDone = $false
 foreach ($sp in $samplers) {
     if (-not (Test-Path $sp.script)) { continue }
     $spPid = ReadPid $sp.pidF
@@ -327,6 +352,18 @@ foreach ($sp in $samplers) {
         # 就把这个刚起 4 秒的正常进程杀了重拉 —— hwmon.log 里 08 秒内连着两条 start。
         # 判据只用「可证伪」的那一半：心跳比进程活得还久，就必然不是它写的。300 秒口径与
         # verify.ps1 的「刚起 300 秒内只记 info」一致；进程本身够老时照旧复核 + 杀。
+        # 第二档（2026-12-07）：睡眠唤醒。机器睡多久，心跳就停多久 —— 唤醒后 5 秒内采样进程就会进下一轮，
+        # 但那一轮要先把定位 / 天气跑完（本机实测系统定位 + 两家反查 + IP 全失手 40 秒以上），这段窗口里
+        # 巡检读到的还是「睡前那份」心跳。判据同样只用可证伪的那一半：心跳的年龄比「距上次唤醒」还大
+        # ⇒ 它必然写在机器醒来之前 ⇒ 不能当作「这个进程现在不动」的证据。600 秒窗口：唤醒后 5 秒就进
+        # 下一轮，600 秒是它的百倍余量；真卡死最多晚 10 分钟被发现（ensure 每 2 分钟一轮，共 5 轮），
+        # 而白杀一次的代价是面板空窗 + 白跑一遍定位（2026-12-07 13:27:45 实测就是这么白杀的）。
+        if (-not $spWakeAgeDone) { $spWakeAge = Get-ResumeAgeSec; $spWakeAgeDone = $true }
+        $spWoke = ($spWakeAge -ge 0 -and $spWakeAge -lt 600 -and $spAge -gt $spWakeAge)
+        if ($spWoke) {
+            Log ('ensure: ' + $sp.name + ' heartbeat ' + $spAge + 's predates the wake (' + $spWakeAge + 's ago) - left alone')
+            continue
+        }
         $spPidAge = -1
         try {
             $spProc = Get-Process -Id $spPid -ErrorAction Stop

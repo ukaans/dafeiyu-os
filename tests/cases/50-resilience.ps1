@@ -952,6 +952,7 @@ function Log([string]$m) { [IO.File]::AppendAllText('__OUT__', 'log:' + $m + "`n
 function ReadPid([string]$p) { if (Test-Path -LiteralPath $p) { return $fakePid } return 0 }
 function ProcAlive([int]$q) { return ($q -eq $fakePid) }
 function StartHidden([string]$exe, [string[]]$argv) { [IO.File]::AppendAllText('__OUT__', 'start' + "`n") }
+function Get-ResumeAgeSec { return -1 }   # 唤醒档：-1 = 查不到，这几条用例验的是别的分支
 '@ -replace '__SAND__', $tmp -replace '__OUT__', $out -replace '__FAKE__', "$fakePid"
         $runner = [scriptblock]::Create($head + "`n" + $seg)
 
@@ -1056,6 +1057,7 @@ function ReadPid([string]$p) { if (Test-Path -LiteralPath $p) { return $fakePid 
 function ProcAlive([int]$q) { return ($q -eq $fakePid) }
 function AgentHealthy { return [bool]$global:__dshHealthy }
 function StartHidden([string]$exe, [string[]]$argv) { [IO.File]::AppendAllText('__OUT__', 'start' + "`n") }
+function Get-ResumeAgeSec { return -1 }   # 唤醒档：-1 = 查不到，这几条用例验的是别的分支
 '@ -replace '__SAND__', $tmp -replace '__OUT__', $out -replace '__FAKE__', "$fakePid"
         $runner = [scriptblock]::Create($head + "`n" + $seg)
 
@@ -1153,6 +1155,7 @@ $ErrorActionPreference = 'SilentlyContinue'
 function Log([string]$m) { [IO.File]::AppendAllText('__OUT__', 'log:' + $m + "`n") }
 function Test-Mutex([string]$n) { return [bool]$global:__dshMtx }
 function StartHidden([string]$exe, [string[]]$argv) { [IO.File]::AppendAllText('__OUT__', 'start' + "`n") }
+function Get-ResumeAgeSec { return -1 }   # 唤醒档：-1 = 查不到，这几条用例验的是别的分支
 '@ -replace '__SAND__', $tmp -replace '__OUT__', $out
         $runner = [scriptblock]::Create($head + "`n" + $seg)
 
@@ -1668,6 +1671,7 @@ function Log([string]$m) { [IO.File]::AppendAllText('__OUT__', 'log:' + $m + "`n
 function ReadPid([string]$p) { if (Test-Path -LiteralPath $p) { return $fakePid } return 0 }
 function ProcAlive([int]$q) { return ($q -eq $fakePid) }
 function StartHidden([string]$exe, [string[]]$argv) { [IO.File]::AppendAllText('__OUT__', 'start' + "`n") }
+function Get-ResumeAgeSec { return -1 }   # RES-029 的唤醒档：未知 = -1，这条用例验的是「刚起」那一档
 '@ -replace '__SAND__', $tmp -replace '__OUT__', $calls -replace '__FAKE__', "$($helper.Id)"
         $runner = [scriptblock]::Create($head + [char]10 + $seg)
         [IO.File]::WriteAllText($calls, '')
@@ -1685,3 +1689,94 @@ function StartHidden([string]$exe, [string[]]$argv) { [IO.File]::AppendAllText('
 
     'hwmon 启动即写心跳（第一轮被卡 6 秒时 0.6 秒就有心跳）+ 巡检对「心跳比进程还老」不再判卡死；杀路径与 300 秒口径都在（静态 + 两形态活体）'
 } -Hint '症状：每次开机/重启后 hwmon.log 里连着两条 start（第一条刚起来 4 秒就被巡检杀了）；看 ensure-all.log 有一行「hwmon hung (no heartbeat 42850s)」，而那个心跳是上一次开机留下的'
+Test-Case RES-029 '健壮' '睡眠唤醒后不许白杀采样进程、自检也不许因此假红（心跳比「距上次唤醒」还老 = 放过）' medium {
+    # 2026-12-07 实测：机器 13:27:36 从睡眠恢复（Power-Troubleshooter Id=1），13:27:45 巡检就把 wxmon 杀了 ——
+    # ensure-all.log 落「wxmon hung (no heartbeat 54746s), killed pid=13844, restarted」，54746 秒正是这一觉
+    # 的长度（心跳停在睡前那一轮），而进程完全正常：唤醒后 5 秒它就进下一轮，那一轮要先把系统定位 + 两家
+    # 反查 + 天气跑完（本机全失手 40 秒以上）。同一时刻人跑 verify.ps1 也是假红 —— 它的第一档宽限看
+    # LastBootUpTime（只记开机、不记唤醒），那时开机时长 59471 秒，早过了 900 秒。
+    # 本轮两处补：①巡检段加「唤醒」这一档 —— 心跳的年龄比「距上次唤醒」还大 ⇒ 它必然写在机器醒来之前；
+    # ②verify.ps1 的宽限改用「清醒时长」= min(开机时长, 距上次唤醒)。与 RES-028 同族（都是「心跳的老
+    # 不能用来说明进程现在不动」），但那一条只管开机、管不到睡眠唤醒。
+    $root = Get-DshRoot
+    $ens = Read-Raw (Join-Path $root 'drawer\ensure-all.ps1')
+    $ver = Read-Raw (Join-Path $root 'verify.ps1')
+
+    # ---- 静态：巡检段必须能算出「唤醒年龄」，且判据是「心跳比唤醒还老」 ----
+    if ($ens.IndexOf('function Get-ResumeAgeSec') -lt 0) { throw 'ensure-all 没有 Get-ResumeAgeSec（只看 LastBootUpTime 的话，睡眠唤醒后永远算「早该杀了」）' }
+    if ($ens -notmatch "Power-Troubleshooter'; Id = 1") { throw 'Get-ResumeAgeSec 没读睡眠唤醒事件（Power-Troubleshooter Id=1）' }
+    if ($ens -notmatch "Kernel-Power'; Id = 107") { throw 'Get-ResumeAgeSec 没读恢复事件（Kernel-Power Id=107）' }
+    $s = $ens.IndexOf('# 3b) 采样进程')
+    $e = $ens.IndexOf('# 4) 启动队列')
+    if ($s -lt 0 -or $e -le $s) { throw 'ensure-all 里找不到「3b) 采样进程」段' }
+    $seg = $ens.Substring($s, $e - $s)
+    foreach ($needle in @('$spWakeAge', '$spWoke', 'predates the wake')) {
+        if ($seg -notmatch [regex]::Escape($needle)) { throw ('采样段没有「唤醒」这一档（缺 ' + $needle + '）') }
+    }
+    if ($seg -notmatch '\$spWakeAge\s*-lt\s*600') { throw '唤醒宽限不是 600 秒口径（唤醒后 5 秒就进下一轮，600 秒是它的余量；改太小会白杀、改太大真卡死没人管）' }
+    if ($seg -notmatch '\$spAge\s*-gt\s*\$spWakeAge') { throw '采样段没有把「心跳比唤醒还老」当判据（只按唤醒年龄放过，会把唤醒后真卡死的进程也放过）' }
+    if ($seg.IndexOf('$spWoke') -gt $seg.IndexOf('taskkill.exe /PID $spPid')) { throw '唤醒宽限写在杀之后（等于没写）' }
+    if ($seg -notmatch 'taskkill\.exe /PID \$spPid') { throw '加了唤醒宽限却把定点杀删了（真卡死时没人管）' }
+
+    # ---- 静态：verify.ps1 的宽限必须用「清醒时长」，而不是「开机多久」 ----
+    if ($ver.IndexOf('$awakeAge') -lt 0) { throw 'verify.ps1 没有 $awakeAge（宽限还在按 LastBootUpTime 算，睡眠唤醒后必假红）' }
+    if ($ver -notmatch "Power-Troubleshooter") { throw 'verify.ps1 没读睡眠唤醒事件（唤醒后清醒时长仍按开机算）' }
+    if ($ver -notmatch '\$wakeAge\s*-lt\s*\$awakeAge') { throw 'verify.ps1 没把「清醒时长」取成 min(开机时长, 距上次唤醒)' }
+    if ($ver -notmatch '\$awakeAge\s*-ge\s*0\s*-and\s*\$awakeAge\s*-le\s*900') { throw 'verify.ps1 的宽限分支没用 $awakeAge（或阈值不是 900 秒）' }
+    if ($ver -notmatch '\$staleAge\s*-gt\s*\$awakeAge') { throw 'verify.ps1 的唤醒宽限少了可证伪的那一半（只看「清醒不足 900 秒」会把「心跳文件根本不存在」也遮掉，RES-026 咬的就是那种）' }
+    if ($ver -notmatch '\$noEvidence') { throw 'verify.ps1 没有「心跳与数据都没有」的单独一档（刚装 / 刚开机与「唤醒后真卡死」被混成同一档）' }
+
+    # ---- 活体：巡检段对着「心跳 20000s 前 + 机器刚醒 30 秒」必须放过，且这条宽限有边界 ----
+    $tmp = Join-Path $env:TEMP ('dsh_wake_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    [void](New-Item -ItemType Directory -Path $tmp -Force)
+    $helper = $null
+    try {
+        [IO.File]::WriteAllText((Join-Path $tmp 'wxmon.ps1'), '# stub')
+        [IO.File]::WriteAllText((Join-Path $tmp 'hwmon.ps1'), '# stub')
+        $hpsi = New-Object System.Diagnostics.ProcessStartInfo
+        $hpsi.FileName = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $hpsi.Arguments = '-NoProfile -Command "Start-Sleep 60"'
+        $hpsi.UseShellExecute = $false
+        $hpsi.CreateNoWindow = $true
+        $helper = [System.Diagnostics.Process]::Start($hpsi)
+        Start-Sleep -Milliseconds 600
+
+        $headRaw = @'
+$appDir = '__SAND__'
+$fakePid = __FAKE__
+$ErrorActionPreference = 'SilentlyContinue'
+function Log([string]$m) { [IO.File]::AppendAllText('__OUT__', 'log:' + $m + "`n") }
+function ReadPid([string]$p) { if (Test-Path -LiteralPath $p) { return $fakePid } return 0 }
+function ProcAlive([int]$q) { return ($q -eq $fakePid) }
+function StartHidden([string]$exe, [string[]]$argv) { [IO.File]::AppendAllText('__OUT__', 'start' + "`n") }
+function Get-ResumeAgeSec { return __WAKE__ }
+'@
+        $runs = @(
+            @{ tag = 'woke';  wake = 30;   out = (Join-Path $tmp 'calls_woke.txt') },
+            @{ tag = 'stale'; wake = 5000; out = (Join-Path $tmp 'calls_stale.txt') }
+        )
+        foreach ($r in $runs) {
+            foreach ($nm in @('wxmon', 'hwmon')) {
+                [IO.File]::WriteAllText((Join-Path $tmp ($nm + '.hb')), 'ts=1')
+                [IO.File]::WriteAllText((Join-Path $tmp ($nm + '.pid')), "$($helper.Id)")
+                (Get-Item -LiteralPath (Join-Path $tmp ($nm + '.hb'))).LastWriteTime = (Get-Date).AddSeconds(-20000)
+            }
+            $head = $headRaw.Replace('__SAND__', $tmp).Replace('__FAKE__', "$($helper.Id)").Replace('__WAKE__', "$($r.wake)").Replace('__OUT__', $r.out)
+            [IO.File]::WriteAllText($r.out, '')
+            $sb = [scriptblock]::Create($head.Replace('__SAND__', $tmp) + [char]10 + $seg)
+            & $sb
+        }
+        $woke = [IO.File]::ReadAllText($runs[0].out)
+        $stale = [IO.File]::ReadAllText($runs[1].out)
+        if ($woke -notmatch 'predates the wake') { throw ('机器刚醒 30 秒时巡检没认出「心跳写在醒来之前」（真机上就是每次唤醒白杀一次 wxmon）：' + $woke) }
+        if ($woke -match '(?m)^start$') { throw ('唤醒后正常采样进程被重拉了：' + $woke) }
+        if ($woke -match 'hung') { throw ('唤醒后正常采样进程被判成卡死：' + $woke) }
+        if ($stale -match 'predates the wake') { throw ('唤醒宽限没有边界：距上次唤醒 5000 秒了还在放过（真卡死就没人管了）：' + $stale) }
+    } finally {
+        if ($helper -and -not $helper.HasExited) { try { & taskkill.exe /PID $helper.Id /T /F 2>&1 | Out-Null } catch { } }
+        Start-Sleep -Milliseconds 300
+        try { [System.IO.Directory]::Delete($tmp, $true) } catch { }
+    }
+
+    '巡检对「心跳写在醒来之前」放过且零重拉、这条宽限有 600 秒边界；verify.ps1 的宽限改用「清醒时长」（静态 + 两形态活体）'
+} -Hint '症状：每次睡眠唤醒后 ensure-all.log 有一行「wxmon hung (no heartbeat 5xxxxs), killed …」，面板空窗几十秒；紧接着跑 verify.ps1 还报「自愈也没成功」。两个数字（54746s 心跳 / 59471s 开机）都是「睡了多久」，不是「卡了多久」'
