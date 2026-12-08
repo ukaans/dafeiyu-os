@@ -472,3 +472,63 @@ Test-Case RUN-016 '运行时健康' '启动路径唯一：机器上没有绕过�
     }
     ('Run 键 / 启动文件夹里没有本系统的第二自启项，开机后启动链也只跑了一轮')
 } -Hint '这是「改用户自启配置」，需人确认：删 Run 键 DesktopPage 与 SessionGuard、把启动文件夹的 DesktopPage.vbs 移走（不要直接删，先备份）。删前确认 guard 有别的拉起路径（目前只有 ensure-all 2 分钟自愈），详见项目地图 §8-46'
+
+# ---------------------------------------------------------------- 兜底巡检自己有没有在转
+# 2026-12-08：查「谁看着看门狗」时发现，整条自愈链唯一的定时驱动 —— 计划任务 `DesktopPage Ensure`
+# （每 2 分钟跑一次 ensure-all.vbs）—— 既没有心跳、也只在「动手」时才写一行日志，而 verify.ps1 的
+# 任务段只看「存在且已启用」。于是它一旦停摆（被禁用 / 调度设置把它挡在电池之外 / 注册丢了），
+# 抽屉、代理、看门狗、两个采样、滚轮桥、dock 宿主、游戏守卫全都不会被补，屏幕上什么都不会变，
+# 所有自检照样报绿 —— 与本系统历来那批「静默故障」同族，只是这次坏在驱动者身上。
+# 本机证据（2026-12-08）：这台是笔记本（Win32_Battery 有电池、BatteryStatus=2 = 正在用交流电），
+#   而任务设置是 DisallowStartIfOnBatteries=True / StopIfGoingOnBatteries=True / StartWhenAvailable=False
+#   （`schtasks /create` 的默认值，install.ps1 建任务时没有归一），对照 `DesktopPage Autostart` 三个都是反的。
+#   也就是说：一拔电源，兜底巡检不再启动，而自检只会说「已注册（Ready）」。
+# 判据分两半：①装机侧 —— install.ps1 建完任务必须用 Set-ScheduledTask 归一（换台笔记本装不能带同一个洞）；
+#   ②运行侧 —— 本机任务的上次运行时间 / 结果码 / 调度设置。
+Test-Case RUN-017 '运行时健康' '兜底巡检自己在转吗：计划任务真的在跑、拔掉电源也不会停' low {
+    $bad = @()
+    $notes = @()
+
+    # ① 装机侧：schtasks 默认「只在交流电下启动」，install.ps1 必须把两个任务的设置归一
+    $installTxt = Read-Raw (Join-Path (Get-DshRoot) 'install.ps1')
+    if ($installTxt -notmatch 'Set-ScheduledTask') { $bad += 'install.ps1 建完任务后没有归一调度设置（schtasks 默认「只在交流电下启动」）' }
+    if ($installTxt -notmatch '\-AllowStartIfOnBatteries') { $bad += 'install.ps1 的归一里没有 -AllowStartIfOnBatteries（笔记本一拔电就整链停摆）' }
+    if ($installTxt -notmatch '\-StartWhenAvailable') { $bad += 'install.ps1 的归一里没有 -StartWhenAvailable（错过的轮次不补跑）' }
+
+    # ② 运行侧：本机任务
+    $t = Get-ScheduledTask -TaskName 'DesktopPage Ensure' -ErrorAction SilentlyContinue
+    if (-not $t) {
+        $notes += '本机没有 DesktopPage Ensure 任务（-SkipTask 安装 / 还没安装），只验了装机侧'
+    } else {
+        if ($t.State -eq 'Disabled') { $bad += '任务已被禁用（兜底巡检不再运行）' }
+        $ti = $null
+        try { $ti = $t | Get-ScheduledTaskInfo } catch { }
+        if ($ti) {
+            if ($ti.LastTaskResult -ne 0 -and $ti.LastTaskResult -ne 267009) {
+                if ($ti.LastTaskResult -eq 267011) { $notes += '任务从没跑过（267011）' }
+                else { $bad += ('上次运行结果 = ' + $ti.LastTaskResult + '（既不是 0 也不是「正在运行」）') }
+            }
+            if ($ti.LastRunTime -and $ti.LastRunTime.Year -gt 2000) {
+                $ageSec = [int](((Get-Date) - $ti.LastRunTime).TotalSeconds)
+                $awake = Get-DshAwake
+                $awakeSec = -1
+                if ($awake) { $awakeSec = [int]$awake.Seconds }
+                if ($awakeSec -ge 0 -and $ageSec -gt ($awakeSec + 300)) {
+                    # 这段间隔比机器这一轮清醒的时间还长 ⇒ 中间在睡，不算停摆（与 RES-029 同一条可证伪判据）
+                    $notes += ('上次运行 ' + $ti.LastRunTime.ToString('MM-dd HH:mm') + '，比机器这轮清醒的时间还早（中间在睡，不判）')
+                } elseif ($ageSec -gt 900) {
+                    $wokeTxt = '清醒时长读不到'
+                    if ($awakeSec -ge 0) { $wokeTxt = ('机器已清醒 ' + [int]($awakeSec / 60) + ' 分钟') }
+                    $bad += ('上次运行 ' + $ti.LastRunTime.ToString('MM-dd HH:mm') + '（' + [int]($ageSec / 60) + ' 分钟前，' + $wokeTxt + '）—— 每 2 分钟一轮的任务 15 分钟没动，兜底巡检停了')
+                } else {
+                    $notes += ('上次运行 ' + $ageSec + 's 前，结果 ' + $ti.LastTaskResult)
+                }
+            }
+        } else { $notes += '读不到任务的上次运行信息' }
+        if ($t.Settings.DisallowStartIfOnBatteries) { $bad += '调度设置「只在交流电下启动」= 拔掉电源后整条自愈链停摆' }
+        if (-not $t.Settings.StartWhenAvailable) { $notes += '调度设置「错过的轮次不补跑」（睡醒后要等到下一个整 2 分钟）' }
+    }
+
+    if ($bad.Count -gt 0) { return @{ Status = 'warn'; Detail = (($bad -join '；') + ' —— 需人确认 / 重跑 install.ps1（见项目地图 §8-48）') } }
+    ('装机侧已归一（电池也启动 / 错过补跑）；本机任务：' + ($notes -join '；'))
+} -Hint '自愈链的定时驱动只有 `DesktopPage Ensure` 一个，它停了抽屉/代理/看门狗/两个采样/滚轮桥/宿主都不会被补，而它们各自只在「动手」时才写日志。修法：`Set-ScheduledTask -TaskName ''DesktopPage Ensure'' -Settings (New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries)`（install.ps1 已归一），被禁用则先启用；详见项目地图 §8-48'

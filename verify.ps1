@@ -58,6 +58,31 @@ foreach ($tn in @('DesktopPage Autostart','DesktopPage Ensure')) {
         if ($t.State -eq 'Disabled') { Info "$tn 已禁用（不会自启）" } else { Ok "$tn 已注册（$($t.State)）" }
     } else { Info "$tn 不存在（不会开机自启 / 没有兜底巡检）" }
 }
+# 兜底巡检是整条自愈链唯一的定时驱动（抽屉 / 代理 / 看门狗 / 两个采样 / 滚轮桥 / dock 宿主 / 守卫
+# 全靠它补），而 ensure-all 只在「动手」时才写一行日志 —— 它自己停了，屏幕上什么都不会变。
+# 所以这里把「上次真的跑了吗」「拔掉电源会不会停」直接摆出来（2026-12-08）。判红交给 RUN-017；
+# 本段只提示，与上面「任务缺失不算失败」保持一致（有人可能故意禁用）。
+$ensureTask = Get-ScheduledTask -TaskName 'DesktopPage Ensure' -ErrorAction SilentlyContinue
+if ($ensureTask) {
+    $lastTxt = '上次运行：读不到'
+    try {
+        $etInfo = $ensureTask | Get-ScheduledTaskInfo
+        if ($etInfo.LastRunTime -and $etInfo.LastRunTime.Year -gt 2000) {
+            $etAgeMin = [int](((Get-Date) - $etInfo.LastRunTime).TotalMinutes)
+            $nextTxt = ''
+            if ($etInfo.NextRunTime -and $etInfo.NextRunTime.Year -gt 2000) { $nextTxt = ('，下一次 ' + $etInfo.NextRunTime.ToString('HH:mm')) }
+            $lastTxt = ('上次运行：' + $etInfo.LastRunTime.ToString('MM-dd HH:mm') + '（' + $etAgeMin + ' 分钟前），结果 ' + $etInfo.LastTaskResult + $nextTxt)
+        } else {
+            $lastTxt = '上次运行：从没跑过'
+        }
+    } catch { }
+    $sched = @()
+    if ($ensureTask.Settings.DisallowStartIfOnBatteries) { $sched += '电池供电时不启动（自愈链会整链停摆）' }
+    if (-not $ensureTask.Settings.StartWhenAvailable) { $sched += '错过的轮次不补跑' }
+    $schedTxt = '电池也启动 / 错过补跑'
+    if ($sched.Count -gt 0) { $schedTxt = ($sched -join '；') }
+    Info ('DesktopPage Ensure ' + $lastTxt + '；调度：' + $schedTxt)
+}
 
 Write-Host "== 进程"
 $ahk = Get-Process -Name 'AutoHotkey64' -ErrorAction SilentlyContinue
