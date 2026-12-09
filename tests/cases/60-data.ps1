@@ -101,17 +101,24 @@ Test-Case DAT-005 '数据' '生成物 JS 语法合法' medium {
     try {
         foreach ($f in @('hw-data.js', 'wx-data.js', 'todo-data.js')) {
             $p = Join-Path $wall $f
-            if (-not (Test-Path -LiteralPath $p)) { $bad += ($f + ' 缺失'); continue }
-            # 先快照再验：hwmon 每 2s 用 Move-Item 覆盖 hw-data.js，node 直接打开原文件
-            # 会偶尔撞上"正在被替换"的那一瞬，报成 Cannot find module —— 假阳性
-            # （2026-11-05 夜间实测出现过一次，同一个文件手跑 120 次全绿）。
-            # 快照读失败就重试；读到的仍是一份完整内容，真语法错照样会红。
+            # 先快照再验：hwmon 每 2s 用「写 tmp + Move-Item -Force」覆盖 hw-data.js，而 Windows 上
+            # 覆盖式移动是「先删目标再改名」—— 存在一个目标文件不存在的窗口（整机忙时会被拉长到几十毫秒）。
+            # 原来这里先用单次 Test-Path 判「缺失」、再进快照重试循环，等于把那个窗口判成了「文件不在」：
+            # 2026-12-09 07:54 与 07:56 两轮全量就这么各红了一次（单跑 3 次全绿，文件其实一直在）。
+            # 现在「在不在」也走同一个重试窗口：5 × 120ms 内出现过就算在，5 次都没见到才是真缺失。
             $copied = $false
+            $seen = $false
             for ($k = 0; $k -lt 5 -and -not $copied; $k++) {
+                if (Test-Path -LiteralPath $p) { $seen = $true }
+                else { Start-Sleep -Milliseconds 120; continue }
                 try { [System.IO.File]::Copy($p, $snap, $true); $copied = $true }
                 catch { Start-Sleep -Milliseconds 120 }
             }
-            if (-not $copied) { $bad += ($f + ' → 连续 5 次读不到（采样进程正在写？）'); continue }
+            if (-not $copied) {
+                if (-not $seen) { $bad += ($f + ' 缺失（5 × 120ms 都没见到，不是替换窗口）') }
+                else { $bad += ($f + ' → 连续 5 次读不到（采样进程正在写？）') }
+                continue
+            }
             $n++
             $o = & $node.Source --check $snap 2>&1
             if ($LASTEXITCODE -ne 0) {

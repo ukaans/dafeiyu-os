@@ -145,7 +145,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1 -Intrusive
 | SEC-007 | 4 份日志里没有 `sk-` 密钥明文 |
 | SEC-008 | 待办正文换行不能注入多行 —— 用**隔离实例**验（临时目录 + 独立端口 + 独立 `LOCALAPPDATA`），不写真实 `todo.txt`，因此 Safe 模式也会跑 |
 
-### 40-runtime · 运行时健康（17 条）
+### 40-runtime · 运行时健康（18 条）
 | 编号 | 查什么 |
 |---|---|
 | RUN-001 | 抽屉 / 代理 / 看门狗 / Lively 存活，且抽屉只有 1 个实例 |
@@ -165,6 +165,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1 -Intrusive
 | RUN-015 | **`hwmon.hb` 心跳新鲜**：与 `RUN-014` 同构（2026-11-26 加）。`hwmon` 每 2 秒写一次 `hw-data.js`，卡住时硬件面板只是冻在最后一帧、pid 判活看不出来；判据 = 心跳文件存在、内容 `ts=<epoch毫秒>`、mtime 距今 ≤180s（2s × 90 轮，与 `ensure-all` 采样段的阈值一致），机器恢复通电不足 180s 时只报数不判红 |
 | RUN-016 | **启动路径唯一**：本系统的进程不许被 `install.ps1` 之外的第二条自启路径拉起。三组取证：①`HKCU/HKLM/HKLM32` 的 `Run` 键里有没有值指向 `DesktopPage.ahk` / `DesktopPage\AutoHotkey64.exe` / `SessionGuard.exe`（本机实测三条遗留项，抽屉的父进程直接是 `explorer.exe`）；②启动文件夹里有没有 `.vbs/.cmd/.bat/.ps1` 调用 `start-all.vbs`（本机 `DesktopPage.vbs` 每次登录把整条链再跑一遍）；③`start-all.log` 里开机后 10 分钟内是否出现两轮 `start: appDir=`。命中只报 `warn`（删自启项属「改用户自启配置」，按铁律需人确认），挂 §8-46（2026-12-06） |
 | RUN-017 | **兜底巡检自己在转吗**：整条自愈链只有一个定时驱动（计划任务 `DesktopPage Ensure` 每 2 分钟跑 `ensure-all.vbs`，抽屉/代理/看门狗/两个采样/滚轮桥/dock 宿主/守卫全靠它补），它既没有心跳、也只在「动手」时才写一行日志，而 `verify.ps1` 的任务段只看「存在且已启用」。判据分两半：①装机侧 —— `install.ps1` 建完任务后必须 `Set-ScheduledTask` 归一调度（`-AllowStartIfOnBatteries` / `-StartWhenAvailable`），否则 `schtasks /create` 的默认「只在交流电下启动」会让笔记本一拔电就整链静默停摆（本机 2026-12-08 实测 `DisallowStartIfOnBatteries=True` / `StartWhenAvailable=False`，对照 `DesktopPage Autostart` 三个值全反）；②运行侧 —— 本机任务的 `LastRunTime` 距今 ≤900s（这段若比机器清醒时长还长只记 info，睡眠不算停摆）、`LastTaskResult` ∈ {0, 267009}、`DisallowStartIfOnBatteries` 必须为假。命中只报 `warn`（挂 §8-48） |
+| RUN-018 | **登录启动链本身起得来吗**：`DesktopPage Autostart` 是整条链唯一的入口，它被禁用 / 触发器被关 / 动作指向的文件没了（仓库或安装目录搬过家）/ 调度退回「只在交流电下启动」，登录后屏幕上什么都不会变，而 `verify.ps1` 只报「已注册（Ready）」—— 与 `RUN-017` 同族，坏在入口而不是驱动者。判据：两个任务逐个查 `State` 不是 `Disabled`、动作参数里的 `.vbs` 落地文件必须存在（本机两处不对称：`Autostart` 带引号、`Ensure` 不带，正则要两种都认）、`DisallowStartIfOnBatteries` / `StopIfGoingOnBatteries` 为假、至少一个启用的触发器、`Autostart` 的 `LastTaskResult` ∈ {0, 267009, 267011}。命中只报 `warn`（挂 §8-48，2026-12-09） |
 
 ### 50-resilience · 健壮性与容量（29 条）
 | 编号 | 查什么 |
@@ -206,13 +207,13 @@ powershell -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1 -Intrusive
 | DAT-002 | `items.tsv` 4 列、路径有效率 ≥80% |
 | DAT-003 | `hidden.dat` 无孤儿条目 |
 | DAT-004 | `dock.txt` ≤6 行、`路径\|显示名\|图标`、路径有效 |
-| DAT-005 | `hw/wx/todo-data.js` 语法合法（半个对象会让整页脚本挂） |
+| DAT-005 | `hw/wx/todo-data.js` 语法合法（半个对象会让整页脚本挂）。**先快照再验**：`hwmon` 每 2 秒用「写 tmp + `Move-Item -Force`」覆盖 `hw-data.js`，Windows 上覆盖式移动会短暂出现「目标不存在」，所以「文件在不在」和「快照读得到」共用同一个 `5 × 120ms` 重试窗口 —— 5 次都没见到才判缺失（2026-12-09：此前单次 `Test-Path` 在整机忙时假红过两轮） |
 | DAT-006 | `desktop_positions.tsv` 3 列且坐标是整数 |
 | DAT-007 | `items.tsv` 引用的图标文件在 `icons\` 里存在 |
 | DAT-008 | **待办生成物整份替换**：`SyncTodoFile` 不许「先 `FileDelete(TODO_JS)` 再 `FileAppend`」（删成功后有「文件不存在」空窗，壁纸 10 秒热加载会读到空面板；删失败则追加在旧内容后面，每次同步再叠一份 `__TODO_TS`，只增不减且 `node --check` 照样过）；必须走 `WriteFileAtomic`（tmp + `FileMove`，`UTF-8-RAW` 与代理侧一致）。活体看真实 `todo-data.js` 是否只有 1 份定义（2026-11-10 修） |
 | DAT-009 | **图标重建失败时不毁旧图标**：在临时副本上把 `Add-Type` 换成必抛异常，验证「非 0 退出 + 旧图标原样保留 + `icons.new-*` 暂存目录清理干净 + stderr 有 `add-type` 提示」。判据用 `ProcessStartInfo` 起子进程（本机 PS 5.1 的 `Start-Process -RedirectStandard*` 有 bug，会以「测试手法坏了」的形状假红，2026-11-15 修） |
 
-合计 114 条。
+合计 115 条。
 
 ---
 

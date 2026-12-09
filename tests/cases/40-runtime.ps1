@@ -532,3 +532,67 @@ Test-Case RUN-017 '运行时健康' '兜底巡检自己在转吗：计划任务�
     if ($bad.Count -gt 0) { return @{ Status = 'warn'; Detail = (($bad -join '；') + ' —— 需人确认 / 重跑 install.ps1（见项目地图 §8-48）') } }
     ('装机侧已归一（电池也启动 / 错过补跑）；本机任务：' + ($notes -join '；'))
 } -Hint '自愈链的定时驱动只有 `DesktopPage Ensure` 一个，它停了抽屉/代理/看门狗/两个采样/滚轮桥/宿主都不会被补，而它们各自只在「动手」时才写日志。修法：`Set-ScheduledTask -TaskName ''DesktopPage Ensure'' -Settings (New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries)`（install.ps1 已归一），被禁用则先启用；详见项目地图 §8-48'
+
+# ---------------------------------------------------------------- 启动链任务本身起得来吗
+# 2026-12-09：12-08 补的 `RUN-017` 只盯了「兜底巡检在不在转」（`DesktopPage Ensure`），
+# 登录那一半没人看。`DesktopPage Autostart` 是整条链唯一的入口：它被禁用 / 触发器被关 /
+# 动作指向的文件没了（仓库或安装目录搬过家）/ 调度退回「只在交流电下启动」，登录后屏幕上
+# 什么都不会变，而 `verify.ps1` 的任务段只会说「已注册（Ready）」—— 与 12-08 那条同族，
+# 只是坏在「入口」而不是「驱动者」身上。
+# 本机实测两处不对称（取路径的正则必须两个都认）：`Autostart` 的参数带引号
+# （`wscript.exe "…\start-all.vbs"`），`Ensure` 不带（`wscript.exe C:\…\ensure-all.vbs`）。
+# 只报 warn（low）：这些值改的是用户计划任务，宿主机状态不该让回归测试翻红。
+Test-Case RUN-018 '运行时健康' '登录启动链本身起得来吗：没被禁用、触发器开着、动作指向的文件还在' low {
+    $bad = @()
+    $notes = @()
+    foreach ($spec in @(
+        @{ Name = 'DesktopPage Autostart'; Expect = 'start-all\.vbs';  What = '登录启动链' },
+        @{ Name = 'DesktopPage Ensure';    Expect = 'ensure-all\.vbs'; What = '兜底巡检' }
+    )) {
+        $t = $null
+        try { $t = Get-ScheduledTask -TaskName $spec.Name -ErrorAction Stop } catch { }
+        if (-not $t) { $notes += ($spec.What + ' 任务不在（-SkipTask 安装 / 还没装）'); continue }
+        if ($t.State -eq 'Disabled') { $bad += ($spec.Name + ' 已被禁用 —— 它永远不会被叫醒') }
+
+        # 动作指向的落地文件：搬过家 = 任务还在、每次触发都静默失败（退出码 2），自检照样报「已注册」
+        $argText = (@($t.Actions | ForEach-Object { [string]$_.Arguments }) -join ' ')
+        $m = [regex]::Match($argText, '(?i)([A-Za-z]:\\[^"]*?\.vbs)')
+        if ($m.Success) {
+            $vbs = $m.Groups[1].Value
+            $want = ($spec.Expect -replace '\\', '')
+            if (-not (Test-Path -LiteralPath $vbs)) {
+                $bad += ($spec.Name + ' 的动作指向 ' + $vbs + '，该文件不存在 —— 每次触发都当场失败')
+            } elseif ([IO.Path]::GetFileName($vbs) -notmatch $spec.Expect) {
+                $bad += ($spec.Name + ' 现在跑的是 ' + [IO.Path]::GetFileName($vbs) + '，不是 ' + $want)
+            }
+        } else {
+            $notes += ($spec.Name + ' 的动作里读不到 .vbs 路径（' + $argText.Trim() + '）')
+        }
+
+        if ($t.Settings.DisallowStartIfOnBatteries) { $bad += ($spec.Name + ' 设置「只在交流电下启动」') }
+        if ($t.Settings.StopIfGoingOnBatteries) { $bad += ($spec.Name + ' 设置「切到电池就停」 —— 启动链可能被打断') }
+        $live = @($t.Triggers | Where-Object { $_.Enabled })
+        if ($live.Count -eq 0) { $bad += ($spec.Name + ' 一个启用的触发器都没有（任务在、永远不触发）') }
+    }
+
+    # 登录链上一次到底是成功还是失败（0 / 正在运行 / 从没跑过之外都算坏）
+    $ta = $null
+    try { $ta = Get-ScheduledTask -TaskName 'DesktopPage Autostart' -ErrorAction Stop } catch { }
+    if ($ta) {
+        $ti = $null
+        try { $ti = $ta | Get-ScheduledTaskInfo } catch { }
+        if ($ti) {
+            if (@(0, 267009, 267011) -notcontains $ti.LastTaskResult) {
+                $bad += ('DesktopPage Autostart 上次运行结果 = ' + $ti.LastTaskResult + '（0 = 成功 / 267009 = 正在运行 / 267011 = 从没跑过，其余都算失败）')
+            }
+            if ($ti.LastRunTime -and $ti.LastRunTime.Year -gt 2000) {
+                $notes += ('登录链上次运行 ' + $ti.LastRunTime.ToString('MM-dd HH:mm'))
+            }
+        }
+    }
+
+    if ($bad.Count -gt 0) { return @{ Status = 'warn'; Detail = (($bad -join '；') + ' —— 需人确认 / 重跑 install.ps1（见项目地图 §8-48）') } }
+    $ok = '两个任务都没被禁用、触发器都开着、动作指向的文件都在、调度里没有电池限制'
+    if ($notes.Count -gt 0) { $ok += '；' + ($notes -join '；') }
+    $ok
+} -Hint '登录启动链断了没有任何东西能救（它自己就是唯一的入口）：`Get-ScheduledTask -TaskName ''DesktopPage Autostart'' | Select State,@{n=''动作'';e={$_.Actions.Arguments}}` 看动作路径在不在，`Set-ScheduledTask` 归一调度设置，被禁用就 `Enable-ScheduledTask`；重装走 `install.ps1` 会一并归一。详见项目地图 §8-48'
