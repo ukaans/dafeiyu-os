@@ -400,6 +400,10 @@ $nextResolve = (Get-Date).AddSeconds($resolveEvery)
 Write-WxLog ('start pid=' + $PID + ' dir=' + $dir)
 
 while ($true) {
+    # 一轮的「开工时刻」（2026-12-09 新增）：等待期睡着由下面的 wake gap 管，
+    # 但「开工之后才睡着」的那一轮会把 $roundEnd 写成醒来之后的时刻，wake gap 就永远不出现 ——
+    # 只有记下开工时刻，才分得清「这一轮跨过了睡眠」还是「它本来就慢」。
+    $roundT0 = Get-Date
     # 壁纸目录复核：新目录必须真有 dsh.js 才切（解析兜底的 dsqq0001.ab1 在别的机器上可能不存在）
     if ((Get-Date) -ge $nextResolve) {
         $nextResolve = (Get-Date).AddSeconds($resolveEvery)
@@ -495,6 +499,14 @@ while ($true) {
     # 采样循环卡在一个没有超时的调用里（-TimeoutSec 管不到 DNS 解析），日志一行不写、
     # 天气面板冻在前一晚的温度上；只有心跳能让 2 分钟兜底巡检看出「它不动了」。
     Write-WxHb
+
+    # 一轮「开工期间」机器睡了也要留痕（2026-12-09 实测）：休眠会冻结正在等的 HTTP 请求，
+    # 醒来后这一轮带着超时结束，而下面的 $roundEnd 是「醒来之后」才赋的值 —— $gap 只剩几秒，
+    # wake gap 那一行永远不会出现。当天 08:02 睡下、21:37 醒来那段 13.6 小时在 wxmon.log 里
+    # 一个字都没有，旁边只有一条看起来像「天气源超时」的假故障。正常一轮最长约 40 秒
+    #（系统定位 8s + 两家反查各 6~8s + 天气 20s），开工时长超过 120 秒就说明跨过了一次睡眠。
+    $roundSpan = [int]((Get-Date) - $roundT0).TotalSeconds
+    if ($roundSpan -gt 120) { Write-WxLog ('round span ' + $roundSpan + 's: machine slept mid-round, fetch failures above may be bogus') }
 
     # 睡到「墙钟上的截止时刻」，不再用 Start-Sleep -Seconds $Interval（2026-11-25 修复）：
     # 系统睡眠会冻结 Start-Sleep 的计时器，醒来后它还要把「剩余时间」睡完 —— 实测 00:21 睡下、

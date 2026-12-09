@@ -1013,12 +1013,21 @@ Test-Case RES-021 '健壮' '睡眠恢复后采样不拖延（排程按墙钟，�
     if ($wx -notmatch 'Start-Sleep -Seconds 5') { throw 'wxmon 的墙钟轮询粒度不是 5 秒（醒来后可能白等几十秒）' }
     # 睡过头要留痕：否则「醒来数据是旧的」只能靠猜
     if ($wx -notmatch 'wake gap') { throw 'wxmon 睡过头没有留痕（wake gap …）' }
+    # 2026-12-09 补：上面那行只覆盖「等待期间」睡着。若睡眠从一轮的「开工之后」开始（休眠会冻结
+    # 正在等的 HTTP 请求），醒来后这一轮带着超时结束、$roundEnd 变成醒来后的时刻，
+    # wake gap 永远不出现 —— 当天 08:02 睡下、21:37 醒来那段 13.6 小时在 wxmon.log 里
+    # 一个字都没有，旁边只有一条看起来像「天气源超时」的假故障。判据先剥整行注释再匹配
+    #（这段解释本身就写在注释里，不剥会自己判自己）。
+    $wxCode = (($wx -split "`r?`n") | Where-Object { $_.TrimStart() -notlike '#*' }) -join "`n"
+    if ($wxCode -notmatch '\$roundT0\s*=\s*Get-Date') { throw 'wxmon 没有记录一轮的开工时刻（$roundT0），「开工后才睡着」那一轮跨睡眠就查不出来' }
+    if ($wxCode -notmatch 'round span') { throw 'wxmon 没有「一轮开工期间睡着」的留痕（round span …）—— wake gap 只在等待期睡着时才写得出来' }
+    if ($wxCode -notmatch '\$roundSpan -gt 120') { throw 'wxmon 的跨睡眠判据没有 120 秒边界（正常一轮最长约 40 秒，边界太松等于把这条关掉）' }
 
     # 对照：hwmon 2s 一轮，睡眠冻结 2 秒可以忽略，不该跟着改（避免为了统一而引入新风险）
     $hw = Read-Raw (Join-Path $root 'drawer\hwmon.ps1')
     if ($hw -match '\$deadline\s*=\s*\(Get-Date\)') { throw 'hwmon 也改成了墙钟排程：它 2 秒一轮，睡眠冻结可忽略，不必冒这个险' }
 
-    'wxmon 按墙钟排程（5 秒粒度）+ 睡过头留痕；hwmon 保持 2 秒直睡'
+    'wxmon 按墙钟排程（5 秒粒度）+ 睡过头留痕（等待期 wake gap / 开工期 round span 两种）；hwmon 保持 2 秒直睡'
 } -Hint '症状：合盖/睡眠唤醒后天气面板显示昨晚的天气，几分钟后自己变对。这条一旦退回 Start-Sleep，睡醒延迟就回来了'
 
 Test-Case RES-022 '健壮' '代理看护：不健康时既不许杀也不许补起（沙箱活体）' medium {
