@@ -167,7 +167,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1 -Intrusive
 | RUN-017 | **兜底巡检自己在转吗**：整条自愈链只有一个定时驱动（计划任务 `DesktopPage Ensure` 每 2 分钟跑 `ensure-all.vbs`，抽屉/代理/看门狗/两个采样/滚轮桥/dock 宿主/守卫全靠它补），它既没有心跳、也只在「动手」时才写一行日志，而 `verify.ps1` 的任务段只看「存在且已启用」。判据分两半：①装机侧 —— `install.ps1` 建完任务后必须 `Set-ScheduledTask` 归一调度（`-AllowStartIfOnBatteries` / `-StartWhenAvailable`），否则 `schtasks /create` 的默认「只在交流电下启动」会让笔记本一拔电就整链静默停摆（本机 2026-12-08 实测 `DisallowStartIfOnBatteries=True` / `StartWhenAvailable=False`，对照 `DesktopPage Autostart` 三个值全反）；②运行侧 —— 本机任务的 `LastRunTime` 距今 ≤900s（这段若比机器清醒时长还长只记 info，睡眠不算停摆）、`LastTaskResult` ∈ {0, 267009}、`DisallowStartIfOnBatteries` 必须为假。命中只报 `warn`（挂 §8-48） |
 | RUN-018 | **登录启动链本身起得来吗**：`DesktopPage Autostart` 是整条链唯一的入口，它被禁用 / 触发器被关 / 动作指向的文件没了（仓库或安装目录搬过家）/ 调度退回「只在交流电下启动」，登录后屏幕上什么都不会变，而 `verify.ps1` 只报「已注册（Ready）」—— 与 `RUN-017` 同族，坏在入口而不是驱动者。判据：两个任务逐个查 `State` 不是 `Disabled`、动作参数里的 `.vbs` 落地文件必须存在（本机两处不对称：`Autostart` 带引号、`Ensure` 不带，正则要两种都认）、`DisallowStartIfOnBatteries` / `StopIfGoingOnBatteries` 为假、至少一个启用的触发器、`Autostart` 的 `LastTaskResult` ∈ {0, 267009, 267011}。命中只报 `warn`（挂 §8-48，2026-12-09） |
 
-### 50-resilience · 健壮性与容量（29 条）
+### 50-resilience · 健壮性与容量（30 条）
 | 编号 | 查什么 |
 |---|---|
 | RES-001 | `wheel.log` / `dsh-run.log` **有 256KB 轮转**（查写入方代码里的阈值 + `FileMove`/`Move-Item` 改名，不只看尺寸）+ 未超 1MB |
@@ -199,6 +199,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1 -Intrusive
 | RES-027 | **常驻日志按「改名」轮转，不原地截空**：`dsh-agent.log` / `agent-watch.log` / `ensure-all.log` 原来超 256KB 时是 `WriteAllText('')` 原地清空（而同系统的 `wheel.log` / `audit.log` / `hwmon.log` / `wxmon.log` / `dock-add-host.log` 早就都是改名成 `.1`）。实测代价：代理进程从 11-26 14:31 连续跑到 12-04（7.5 天），`dsh-agent.log` 里却只剩 12-03 22:15 起的 3.8 小时（97KB / 1269 行）—— 每约 10 小时被静默抹一次且不留 `.1`，「昨晚三点它为什么重启」已经无从查起。判据：①静态 —— 三处都必须有 `Move-Item … '.1' -Force -ErrorAction Stop`，且剥掉注释后不许再出现 `WriteAllText(<日志变量>, '')`；②活体（函数级，三份各跑一遍）—— 300KB 老日志 + 写一条 → 老内容进 `.1`、主文件只留新那一行；占住 `.1`（只读句柄）→ 改名失败但历史必须原样留着（不许截空）；放开句柄再写 → 必须当场轮转（说明失败后会重试，不是永久哑火）（2026-12-04） |
 | RES-028 | **采样进程刚起时不许把「上一次开机留下的心跳」当卡死**：`ensure-all` 的采样段只看 `$spAge > maxAge` 就杀，而 `.hb` 是跨开机存在的文件 —— 2026-12-05 12:21 实测：机器 12:20:09 开机，`start-all` 12:21:03 拉起 hwmon（pid 9296），巡检 12:21:07 读到的 `hwmon.hb` 还是上一次开机那份（age 42850s），复核 2.1 秒没等到刷新就把这个**刚起 4 秒**的正常进程杀了重拉（`hwmon.log` 里 08 秒内连着两条 `start`）—— 它只是第一轮采样还没跑完（`Get-CimInstance` + CPU 计数器 + `nvidia-smi`，冷启动 3~10 秒）。判据：①静态 —— `hwmon.ps1` 必须有 `Write-HwHb` 且在第一轮采样（`$proc = Get-CimInstance Win32_Processor`）**之前**先调一次，心跳写入只许一处、且仍是 tmp + `Move-Item`；②静态 —— 采样段必须有「`$spPidAge` < 300 且 `$spAge > $spPidAge`」这条**可证伪**的宽限（心跳比进程活得还久 ⇒ 那份心跳必然不是它写的），且宽限要写在 `taskkill` 之前、定点杀不许被删；③活体 —— 沙箱里把 hwmon 第一轮卡住 6 秒，启动心跳仍必须 3.5 秒内出现（实测 0.6s）；④活体 —— 巡检段对着「真实刚起的进程 + 2000s 前的心跳」必须只记 `just started … left alone`、零重拉（2026-12-05） |
 | RES-029 | **睡眠唤醒后不许白杀采样进程、自检也不许因此假红**：`ensure-all` 的采样段判 `$spAge > maxAge` 就杀，而机器睡多久心跳就停多久；12-05 加的 `$spFromPrev`（心跳比进程还老 ⇒ 必然是上一次开机留下的）只管「刚开机」，唤醒时进程与心跳一样老、判不到 —— 2026-12-07 实测：机器 13:27:36 从睡眠恢复（`Power-Troubleshooter Id=1`），`13:27:45` 巡检就落 `wxmon hung (no heartbeat 54746s), killed pid=13844, restarted`（54746 秒正是这一觉的长度），唤醒后 wxmon 要重跑首次定位（最长 40 秒），面板空窗；同一时刻人跑 `verify.ps1` 也报「自愈也没成功」—— 它的宽限看 `LastBootUpTime`，而那个数只记开机、不记唤醒（当时 59471 秒，早过 900 秒）。判据：①静态 —— `ensure-all` 必须有 `Get-ResumeAgeSec`（读 `Power-Troubleshooter Id=1` 与 `Kernel-Power Id=107`），采样段必须有「`$spWakeAge` < 600 且 `$spAge > $spWakeAge`」这条**可证伪**的宽限（心跳年龄比「距上次唤醒」还大 ⇒ 它必然写在机器醒来之前），且写在 `taskkill` 之前、定点杀不许被删；②静态 —— `verify.ps1` 的宽限必须用 `$awakeAge`（min(开机时长, 距上次唤醒)）而不是 `$bootAge`；③活体 —— 沙箱里把「距上次唤醒」注入成 30 秒、心跳 20000 秒前：只许记 `predates the wake … left alone`、零重拉；注入成 5000 秒（超出 600 秒窗口）则必须不再放过（证明这条宽限有边界，不是常开）（2026-12-07） |
+| RES-030 | **睡眠唤醒后不许白杀代理（计数器也不许带过睡眠）**：唯一会 `taskkill` 代理的是 `agent-watch.ps1`（5 秒一轮、连输两次就杀），而「唤醒档」此前只加在 `ensure-all` 的采样段与 `verify.ps1` 上 —— 唤醒后第一轮检查常常早于代理进程被调度（心跳 250ms 一刷也得先拿到 CPU），读到的是睡前那份心跳（2026-12-10 真机 `wake gap 80217s`）；更硬的一条是 `$fails` 这个跨轮次计数器：机器在 `fails=1` 那一刻睡下去，醒来第一轮就是 `fails=2`，当场杀、没有复核。判据：①静态 —— 必须有 `Get-AwakeAgeSec`（读 `Power-Troubleshooter Id=1` / `Kernel-Power Id=107`）、`$script:wakeGraceSec = 60`、`$script:sleepGapSec = 120`，唤醒宽限要带可证伪的那一半（`$hbAge > $awakeAge` ⇒ 心跳写在醒来之前）、且写在 `taskkill` 之前；跨睡眠分支必须把 `$fails` 归零并留痕。②活体三形态（沙箱整脚本 + 假代理）：刚醒 30 秒 + 心跳 20000 秒前 → 只许记 `predates the wake … left alone`、零杀；醒着 5000 秒 + 同样陈旧的心跳 → 必须照旧杀（证明宽限有边界）；「每轮都跨睡眠」→ 必须 `counters reset` 且零杀（2026-12-10） |
 
 ### 60-data · 数据完整性（9 条）
 | 编号 | 查什么 |
@@ -213,7 +214,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1 -Intrusive
 | DAT-008 | **待办生成物整份替换**：`SyncTodoFile` 不许「先 `FileDelete(TODO_JS)` 再 `FileAppend`」（删成功后有「文件不存在」空窗，壁纸 10 秒热加载会读到空面板；删失败则追加在旧内容后面，每次同步再叠一份 `__TODO_TS`，只增不减且 `node --check` 照样过）；必须走 `WriteFileAtomic`（tmp + `FileMove`，`UTF-8-RAW` 与代理侧一致）。活体看真实 `todo-data.js` 是否只有 1 份定义（2026-11-10 修） |
 | DAT-009 | **图标重建失败时不毁旧图标**：在临时副本上把 `Add-Type` 换成必抛异常，验证「非 0 退出 + 旧图标原样保留 + `icons.new-*` 暂存目录清理干净 + stderr 有 `add-type` 提示」。判据用 `ProcessStartInfo` 起子进程（本机 PS 5.1 的 `Start-Process -RedirectStandard*` 有 bug，会以「测试手法坏了」的形状假红，2026-11-15 修） |
 
-合计 115 条。
+合计 116 条。
 
 ---
 

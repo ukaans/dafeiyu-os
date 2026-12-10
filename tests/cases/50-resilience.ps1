@@ -1789,3 +1789,150 @@ function Get-ResumeAgeSec { return __WAKE__ }
 
     '巡检对「心跳写在醒来之前」放过且零重拉、这条宽限有 600 秒边界；verify.ps1 的宽限改用「清醒时长」（静态 + 两形态活体）'
 } -Hint '症状：每次睡眠唤醒后 ensure-all.log 有一行「wxmon hung (no heartbeat 5xxxxs), killed …」，面板空窗几十秒；紧接着跑 verify.ps1 还报「自愈也没成功」。两个数字（54746s 心跳 / 59471s 开机）都是「睡了多久」，不是「卡了多久」'
+Test-Case RES-030 '健壮' '睡眠唤醒后不许白杀代理（计数器也不许带过睡眠）' medium {
+    # 2026-12-10：整条自愈链里最后一个「唤醒后还会白杀组件」的地方是看门狗 ——
+    # ensure-all 的采样段（2026-12-07）有唤醒档、verify.ps1 同一时刻改成看「清醒时长」，
+    # 而唯一会 taskkill 代理的是 agent-watch.ps1，它 5 秒一轮、连输两次就杀：
+    # ①唤醒后第一轮检查常常早于代理进程被调度（代理心跳 250ms 一刷，也得先拿到 CPU），
+    #   于是读到的是睡前那份心跳（本轮真机 22.3 小时前，wxmon 记 wake gap 80217s）；
+    # ②更硬的一条：$fails 是跨轮次的计数器 —— 机器在 fails=1 那一刻睡下去，醒来第一轮
+    #   就是 fails=2，当场杀，中间没有任何复核。与 wxmon 2026-12-09 修掉的「只看得见
+    #   等待期、看不见开工期」同型，这次盲区在「计数器」上。
+    $root = Get-DshRoot
+    $watchRaw = Read-Raw (Join-Path $root 'drawer\agent-watch.ps1')
+    $watch = (($watchRaw -split "`r?`n") | Where-Object { $_.TrimStart() -notlike '#*' }) -join "`n"
+
+    if ($watch.IndexOf('function Get-AwakeAgeSec {') -lt 0) { throw '看门狗没有 Get-AwakeAgeSec（只看心跳新不新鲜，睡眠唤醒后第一轮必然判死）' }
+    if ($watch -notmatch "Power-Troubleshooter'; Id = 1") { throw 'Get-AwakeAgeSec 没读睡眠唤醒事件（Power-Troubleshooter Id=1）' }
+    if ($watch -notmatch "Kernel-Power'; Id = 107") { throw 'Get-AwakeAgeSec 没读恢复事件（Kernel-Power Id=107）' }
+    if ($watch -notmatch '(?m)^\$script:wakeGraceSec\s*=\s*60\s*$') { throw '唤醒宽限不是 60 秒口径（看门狗 5 秒一轮、60 秒=12 轮；改太小照样白杀，改太大真卡死没人管）' }
+    if ($watch -notmatch '(?m)^\$script:sleepGapSec\s*=\s*120\s*$') { throw '没有 120 秒的跨睡眠判据（正常一轮是 1 秒）' }
+    if ($watch -notmatch 'predates the wake') { throw '唤醒宽限没有留痕（放过时不写一行，事后无从判断这一轮为什么没杀）' }
+    if ($watch -notmatch 'counters reset') { throw '跨睡眠时没有重置计数器的留痕（与 wxmon 的 wake gap / round span 同一个用途）' }
+    $iSleep = $watch.IndexOf('counters reset')
+    $iReset = $watch.LastIndexOf('$fails = 0', $iSleep)
+    if ($iReset -lt 0 -or ($iSleep - $iReset) -gt 400) { throw '跨睡眠分支没有把 $fails 归零（睡前 fails=1，醒来第一轮就是 fails=2 当场杀）' }
+    if ($watch -notmatch '\$hbAge\s*-gt\s*\$awakeAge') { throw '唤醒宽限少了可证伪的那一半（心跳文件时间戳必须早于醒来那一刻，否则醒来后真卡死也被放过）' }
+    if ($watch.IndexOf('predates the wake') -gt $watch.IndexOf('taskkill.exe /PID $pid2')) { throw '唤醒宽限写在杀之后（等于没写）' }
+    if ($watch -notmatch 'taskkill\.exe /PID \$pid2') { throw '加了唤醒宽限却把定点杀删了（真卡死时没人管）' }
+
+    # ---- 活体三形态：全部在沙箱里跑整脚本，真代理 / 真看门狗都不碰 ----
+    # woke  = 刚醒 30 秒 + 心跳 20000 秒前（= 睡前那份）→ 必须放过、零杀
+    # awake = 醒着 5000 秒 + 同样陈旧的心跳   → 宽限必须失效、照旧杀（真卡死有人管）
+    # slept = 醒着 5000 秒，但每一轮都跨过「睡眠」（把 120 秒边界当成 0）→ 计数器归零、零杀
+    $tmp = Join-Path $env:TEMP ('dsh_watch_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    [void](New-Item -ItemType Directory -Path $tmp -Force)
+    $sbxPort = 17491
+    $pwshExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $dummy = $null
+    $procs = @()
+    try {
+        $startDummy = {
+            $dsi = New-Object System.Diagnostics.ProcessStartInfo
+            $dsi.FileName = $pwshExe
+            $dsi.Arguments = '-NoProfile -Command "Start-Sleep 180"'
+            $dsi.UseShellExecute = $false
+            $dsi.CreateNoWindow = $true
+            return [System.Diagnostics.Process]::Start($dsi)
+        }
+        $dummy = & $startDummy
+        Start-Sleep -Milliseconds 500
+
+        # 看门狗「重拉」时跑的 stub 代理：写 pid + 心跳，并真的监听端口（否则 45 秒等待循环会把用例拖死）
+        $stub = @'
+$hb = '__SAND__\dsh-agent.hb'
+$pf = '__SAND__\dsh-agent.pid'
+[IO.File]::WriteAllText($pf, [string]$PID)
+$l = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, __PORT__)
+try { $l.Start() } catch { }
+$t0 = Get-Date
+while (((Get-Date) - $t0).TotalSeconds -lt 25) {
+    try { [IO.File]::WriteAllText($hb, '1') } catch { }
+    Start-Sleep -Milliseconds 300
+}
+'@
+        $stubTxt = $stub.Replace('__SAND__', $tmp).Replace('__PORT__', "$sbxPort")
+        [IO.File]::WriteAllText((Join-Path $tmp 'dsh-agent.ps1'), $stubTxt, (New-Object System.Text.UTF8Encoding($true)))
+
+        $runs = @(
+            @{ tag = 'woke';  wake = '30';   gap = '120' },
+            @{ tag = 'awake'; wake = '5000'; gap = '120' },
+            @{ tag = 'slept'; wake = '5000'; gap = '0'   }
+        )
+        foreach ($r in $runs) {
+            # 每形态都从干净沙箱开始：只清自己有过的几个文件（别动 stub dsh-agent.ps1）
+            foreach ($fn in @('agent-watch.log', 'agent-watch.pid', 'dsh-agent.pid', 'dsh-agent.hb')) {
+                $fp = Join-Path $tmp $fn
+                try { if (Test-Path -LiteralPath $fp) { [IO.File]::Delete($fp) } } catch { }
+            }
+            $hbPath = Join-Path $tmp 'dsh-agent.hb'
+            $pfPath = Join-Path $tmp 'dsh-agent.pid'
+            [IO.File]::WriteAllText($hbPath, '1')
+            (Get-Item -LiteralPath $hbPath).LastWriteTime = (Get-Date).AddSeconds(-20000)
+            [IO.File]::WriteAllText($pfPath, "$($dummy.Id)")
+
+            # 沙箱看门狗 = 真源码，只改四处：落盘目录 / 互斥体名 / 跨睡眠边界 / 唤醒年龄（不读事件日志，按形态注入）
+            $wv = $watchRaw.Replace('Join-Path $env:LOCALAPPDATA ''DesktopPage''', ('''' + $tmp + ''''))
+            $wv = $wv.Replace('Global\DesktopPage_agentwatch', 'Global\DesktopPage_agentwatch_SBX')
+            $wv = $wv.Replace('$script:sleepGapSec = 120', ('$script:sleepGapSec = ' + $r.gap))
+            $wv = $wv.Replace('    $now = Get-Date', '    return [int]$env:DSH_FAKE_WAKE')
+            $wpath = Join-Path $tmp ('watch_' + $r.tag + '.ps1')
+            [IO.File]::WriteAllText($wpath, $wv, (New-Object System.Text.UTF8Encoding($true)))
+
+            $wpsi = New-Object System.Diagnostics.ProcessStartInfo
+            $wpsi.FileName = $pwshExe
+            $wpsi.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + $wpath + '" -IntervalSec 1 -MaxHbAgeSec 45 -Port ' + $sbxPort
+            $wpsi.UseShellExecute = $false
+            $wpsi.CreateNoWindow = $true
+            $wpsi.EnvironmentVariables['DSH_FAKE_WAKE'] = $r.wake
+            $wp = [System.Diagnostics.Process]::Start($wpsi)
+            $procs += $wp
+            Start-Sleep -Seconds 5
+            try { & taskkill.exe /PID $wp.Id /T /F 2>&1 | Out-Null } catch { }
+            Start-Sleep -Milliseconds 400
+
+            $logTxt = ''
+            $logPath = Join-Path $tmp 'agent-watch.log'
+            if (Test-Path -LiteralPath $logPath) { $logTxt = [IO.File]::ReadAllText($logPath) }
+            $killed = ($logTxt -match 'watch: kill pid=')
+
+            if ($r.tag -eq 'woke') {
+                if ($logTxt -notmatch 'predates the wake') { throw ('刚醒 30 秒、心跳是睡前那份时，看门狗没认出「时间线断了」（真机表现就是每次唤醒白杀一次代理）：' + $logTxt) }
+                if ($killed) { throw ('唤醒后把正常代理杀了：' + $logTxt) }
+            }
+            if ($r.tag -eq 'awake') {
+                if (-not $killed) { throw ('醒着 5000 秒、心跳照样陈旧时没杀（唤醒宽限失了边界，真卡死就没人管了）：' + $logTxt) }
+            }
+            if ($r.tag -eq 'slept') {
+                if ($logTxt -notmatch 'counters reset') { throw ('跨睡眠没有重置计数器（睡前 fails=1 会带过时间线）：' + $logTxt) }
+                if ($killed) { throw ('计数器没归零：跨过睡眠后照样连输两次把代理杀了：' + $logTxt) }
+            }
+
+            # 清掉这一形态可能被拉起的 stub（它占着端口、还会一直刷心跳，会污染下一形态）
+            $vp = 0
+            try { if (Test-Path -LiteralPath $pfPath) { $vp = [int](("" + [IO.File]::ReadAllText($pfPath)).Trim()) } } catch { }
+            if ($vp -gt 0 -and $vp -ne $dummy.Id) { try { & taskkill.exe /PID $vp /T /F 2>&1 | Out-Null } catch { } }
+            Start-Sleep -Milliseconds 400
+
+            if ($dummy.HasExited) {
+                # awake 形态会真杀 dummy —— 后一形态需要它重新活着
+                $dummy = & $startDummy
+                Start-Sleep -Milliseconds 500
+            }
+        }
+    } finally {
+        foreach ($p in $procs) { if ($p -and -not $p.HasExited) { try { & taskkill.exe /PID $p.Id /T /F 2>&1 | Out-Null } catch { } } }
+        if ($dummy -and -not $dummy.HasExited) { try { & taskkill.exe /PID $dummy.Id /T /F 2>&1 | Out-Null } catch { } }
+        try {
+            $pf2 = Join-Path $tmp 'dsh-agent.pid'
+            if (Test-Path -LiteralPath $pf2) {
+                $vp2 = [int](("" + [IO.File]::ReadAllText($pf2)).Trim())
+                if ($vp2 -gt 0) { & taskkill.exe /PID $vp2 /T /F 2>&1 | Out-Null }
+            }
+        } catch { }
+        Start-Sleep -Milliseconds 300
+        try { [System.IO.Directory]::Delete($tmp, $true) } catch { }
+    }
+
+    '唤醒后心跳比醒来还老 → 放过且零杀；醒着 5000 秒 → 宽限失效照旧杀；跨睡眠的那一轮 → $fails 归零、不带过时间线（静态 + 沙箱三形态）'
+} -Hint '症状：每次睡眠唤醒后 agent-watch.log 里有 watch: kill pid=… + restart，而代理只是心跳被冻在睡前；或睡前刚读到一次 port=False（fails=1），醒来第一轮直接连输两次'
