@@ -80,6 +80,23 @@ function Get-ResumeAgeSec {
     return $sec
 }
 
+# 唤醒宽限的统一判据：某个「心跳 / beat」时间戳是不是写在机器上一次醒来之前。
+# 只取可证伪的那一半：年龄比「距上次唤醒」还大 ⇒ 它必然写在醒来之前 ⇒ 不能当作
+# 「这个进程现在不动」的证据。采样段（2026-12-07）、看门狗（2026-12-10）已经各自被
+# 白杀过一次；本文件里剩下的两处杀进程（1b 滚轮桥 / 守卫段）是同一形状。而 2026-12-08
+# 起「DesktopPage Ensure」改成 StartWhenAvailable —— 睡过去的那些轮次会在唤醒那一刻
+# 立刻补跑，正好落在「所有 beat 都还是睡前那份」的窗口里，这条路只会更容易撞上。
+# 窗口 180 秒：桥与守卫都是 5 秒一档的 beat（180 = 36 档余量）；真卡死最多晚 3 分钟
+# 被发现，而白杀一次要赔上滚轮哑几秒 / 反作弊守卫空窗 8 秒 + 一行「hung」的假警报。
+$killWakeGraceSec = 180
+
+function Test-PredatesWake([int]$age, [int]$wakeAge, [int]$graceSec) {
+    if ($age -lt 0) { return $false }
+    if ($wakeAge -lt 0) { return $false }
+    if ($wakeAge -ge $graceSec) { return $false }
+    return ($age -gt $wakeAge)
+}
+
 function StartHidden([string]$exe, [string[]]$argv) {
     # 起一个完全没有控制台的进程（等价于 cmd /c start 的 CreateProcess 效果，但绝不带控制台窗口）。
     # 为什么不用 cmd /c start + -WindowStyle Hidden：这台机器的默认终端是 Windows Terminal，
@@ -213,7 +230,8 @@ if ($guardActive) {
 # 「正确地拉起一个必死的桥」，35 小时没人知道（桥日志零新行）。现在只看桥自己持有的
 # 互斥体 Local\DshWheelBridge（probe 不持有它），再用心跳判卡死：
 #   互斥体不在            → 拉起，并把 stderr 重定向留痕 + 6 秒内复查是否真起来
-#   互斥体在但心跳 >180s  → 卡死，按 pid 文件 T 掉，下一轮重拉
+#   互斥体在但心跳 >180s  → 卡死，按 pid 文件 T 掉、当场重拉
+#                           （心跳停在睡前那份 = 机器在睡，不是桥卡死 → 只记一行放过，见 Test-PredatesWake）
 $bridgeScript = Join-Path $appDir 'wheel-bridge.ps1'
 $bridgeErr    = Join-Path $appDir 'wheel-bridge-launch.err'
 $bridgeBoot   = Join-Path $appDir 'wheel-bridge-boot.log'
@@ -226,14 +244,21 @@ if (Test-Path $bridgeScript) {
     # 不把恢复留给下一轮（下一次 ensure 最多要等 2 分钟，这段时间滚轮是哑的 —— 2026-11-14 实测）。
     $needStart = -not (Test-Mutex 'Local\DshWheelBridge')
     if (-not $needStart -and $ageBeat -gt 180) {
-        $bp = ReadPid $bridgePidF
-        if ($bp -gt 0 -and (ProcAlive $bp)) {
-            & taskkill.exe /PID $bp /T /F 2>&1 | Out-Null
-            Log ('ensure: wheel-bridge hung (no beat ' + $ageBeat + 's), killed pid=' + $bp)
+        # 睡眠唤醒：beat 停在睡前那一刻。年龄比「距上次唤醒」还大 ⇒ 它写在醒来之前，
+        # 不能当「桥卡死」的证据（原来这里直接 kill，日志还会写「hung」—— 其实机器在睡）。
+        $bridgeWake = Get-ResumeAgeSec
+        if (Test-PredatesWake $ageBeat $bridgeWake $killWakeGraceSec) {
+            Log ('ensure: wheel-bridge beat ' + $ageBeat + 's predates the wake (' + $bridgeWake + 's ago) - left alone')
         } else {
-            Log ('ensure: wheel-bridge hung (no beat ' + $ageBeat + 's) but pid file missing/stale')
+            $bp = ReadPid $bridgePidF
+            if ($bp -gt 0 -and (ProcAlive $bp)) {
+                & taskkill.exe /PID $bp /T /F 2>&1 | Out-Null
+                Log ('ensure: wheel-bridge hung (no beat ' + $ageBeat + 's), killed pid=' + $bp)
+            } else {
+                Log ('ensure: wheel-bridge hung (no beat ' + $ageBeat + 's) but pid file missing/stale')
+            }
+            $needStart = $true
         }
-        $needStart = $true
     }
     if ($needStart) {
         $bootBefore = 0
@@ -446,7 +471,8 @@ if (Test-Path $dockHostScript) {
     }
 }
 # >>> SessionGuard patch B >>>
-# 游戏守卫自愈：进程不在、或心跳超过 60s（睡眠/卡死），就杀掉重拉。
+# 游戏守卫自愈：进程不在、或心跳超过 60s（真卡死），就杀掉重拉；心跳停在睡前那份
+# （睡眠唤醒）不算卡死，只记一行放过 —— 唤醒后它几百毫秒内就会自己刷回来。
 # 守卫自己有单实例互斥体（Local\SessionGuard.SingleInstance），重复启动只留一个，所以这里
 # 宁可多拉一次也不放过假死。心跳由守卫每 5s 写一次；进程名固定 SessionGuard。
 $guardExe = Join-Path $env:LOCALAPPDATA 'SessionGuard\SessionGuard.exe'
@@ -464,14 +490,21 @@ if (Test-Path -LiteralPath $guardExe) {
     $why = ''
     if ($guardProcs.Count -eq 0) { $restart = $true; $why = 'process missing' }
     elseif ($guardAge -gt 60) {
-        foreach ($gp in $guardProcs) {
-            try {
-                if ($gp.Path -ieq $guardExe) { Stop-Process -Id $gp.Id -Force -ErrorAction SilentlyContinue }
-            } catch { }
+        # 守卫每 5 秒刷一次心跳，机器睡多久它就停多久 —— 唤醒后几百毫秒内就会刷回来。
+        # 年龄比「距上次唤醒」还大 ⇒ 必然写在醒来之前 ⇒ 不是「守卫卡死」（与滚轮桥同一判据）。
+        $guardWake = Get-ResumeAgeSec
+        if (Test-PredatesWake $guardAge $guardWake $killWakeGraceSec) {
+            Log ('ensure: SessionGuard heartbeat ' + $guardAge + 's predates the wake (' + $guardWake + 's ago) - left alone')
+        } else {
+            foreach ($gp in $guardProcs) {
+                try {
+                    if ($gp.Path -ieq $guardExe) { Stop-Process -Id $gp.Id -Force -ErrorAction SilentlyContinue }
+                } catch { }
+            }
+            Start-Sleep -Milliseconds 400
+            $restart = $true
+            $why = 'heartbeat stale ' + $guardAge + 's'
         }
-        Start-Sleep -Milliseconds 400
-        $restart = $true
-        $why = 'heartbeat stale ' + $guardAge + 's'
     }
     if ($restart) {
         $psi = New-Object System.Diagnostics.ProcessStartInfo

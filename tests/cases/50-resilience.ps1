@@ -1936,3 +1936,173 @@ while (((Get-Date) - $t0).TotalSeconds -lt 25) {
 
     '唤醒后心跳比醒来还老 → 放过且零杀；醒着 5000 秒 → 宽限失效照旧杀；跨睡眠的那一轮 → $fails 归零、不带过时间线（静态 + 沙箱三形态）'
 } -Hint '症状：每次睡眠唤醒后 agent-watch.log 里有 watch: kill pid=… + restart，而代理只是心跳被冻在睡前；或睡前刚读到一次 port=False（fails=1），醒来第一轮直接连输两次'
+
+Test-Case RES-031 '健壮' '睡眠唤醒后不许白杀滚轮桥与游戏守卫（巡检里最后两处杀进程）' medium {
+    # 2026-12-11：唤醒档此前只加在采样段（12-07）与看门狗（12-10），而 ensure-all 里还剩两处
+    # 「心跳老了就杀」没有任何唤醒判据 —— 1b 滚轮桥（beat >180s → taskkill 桥）与守卫段
+    # （guard-heartbeat >60s → 杀 SessionGuard 重拉）。机器睡多久这两份 beat 就停多久，唤醒后
+    # 读到的必然是睡前那份，日志却写成「hung」/「heartbeat stale」，其实是机器一直在睡。
+    # 而且 2026-12-08 起「DesktopPage Ensure」带 StartWhenAvailable：睡过去的轮次会在唤醒那一刻
+    # 立刻补跑，正好落在「所有 beat 都还是睡前那份」的窗口里（12-07 13:27:45 采样段就这么白杀过一次）。
+    $root = Get-DshRoot
+    $ensRaw = Read-Raw (Join-Path $root 'drawer\ensure-all.ps1')
+    $ens = (($ensRaw -split "`r?`n") | Where-Object { $_.TrimStart() -notlike '#*' }) -join "`n"
+
+    if ($ens.IndexOf('function Test-PredatesWake') -lt 0) { throw 'ensure-all 没有唤醒宽限的统一判据 Test-PredatesWake（两处杀进程还在按心跳年龄一刀切）' }
+    if ($ens -notmatch '\$age\s*-gt\s*\$wakeAge') { throw 'Test-PredatesWake 少了可证伪的那一半（心跳年龄必须大于「距上次唤醒」，否则醒来后真卡死也被放过）' }
+    if ($ens -notmatch '\$wakeAge\s*-ge\s*\$graceSec') { throw 'Test-PredatesWake 没有宽限上界（宽限常开 = 真卡死永远没人管）' }
+    if ($ens -notmatch '(?m)^\$killWakeGraceSec\s*=\s*180\s*$') { throw '唤醒宽限不是 180 秒口径（桥与守卫都是 5 秒一档的 beat，180 = 36 档；改太小照样白杀，改太大真卡死没人管）' }
+
+    $bS = $ensRaw.IndexOf('$bridgeScript = Join-Path')
+    $bE = $ensRaw.IndexOf('# 2) 看门狗')
+    if ($bS -lt 0 -or $bE -le $bS) { throw 'ensure-all 里找不到 1b) 滚轮桥段' }
+    $bSegRaw = $ensRaw.Substring($bS, $bE - $bS)
+    $bSeg = (($bSegRaw -split "`r?`n") | Where-Object { $_.TrimStart() -notlike '#*' }) -join "`n"
+    if ($bSeg -notmatch 'predates the wake') { throw '滚轮桥段没有唤醒留痕（心跳停在睡前时会被当「hung」杀掉）' }
+    if ($bSeg.IndexOf('predates the wake') -gt $bSeg.IndexOf('taskkill.exe /PID $bp')) { throw '滚轮桥的唤醒宽限写在杀之后（等于没写）' }
+    if ($bSeg -notmatch 'taskkill\.exe /PID \$bp') { throw '加了唤醒宽限却把滚轮桥的定点杀删了（真卡死没人管）' }
+    if ($bSeg -notmatch 'Test-PredatesWake') { throw '滚轮桥段没走统一判据（自己又写了一份，两处判据迟早漂）' }
+
+    $gS = $ensRaw.IndexOf('# >>> SessionGuard patch B >>>')
+    $gE = $ensRaw.IndexOf('# <<< SessionGuard patch B <<<')
+    if ($gS -lt 0 -or $gE -le $gS) { throw 'ensure-all 里找不到游戏守卫自愈段（patch B）' }
+    $gSegRaw = $ensRaw.Substring($gS, $gE - $gS)
+    $gSeg = (($gSegRaw -split "`r?`n") | Where-Object { $_.TrimStart() -notlike '#*' }) -join "`n"
+    if ($gSeg -notmatch 'predates the wake') { throw '守卫段没有唤醒留痕（心跳停在睡前时会被当「heartbeat stale」杀掉重拉）' }
+    if ($gSeg.IndexOf('predates the wake') -gt $gSeg.IndexOf('Stop-Process -Id $gp.Id')) { throw '守卫的唤醒宽限写在杀之后（等于没写）' }
+    if ($gSeg -notmatch 'Stop-Process -Id \$gp\.Id') { throw '加了唤醒宽限却把守卫的定点杀删了（真卡死没人管）' }
+    if ($gSeg -notmatch 'Test-PredatesWake') { throw '守卫段没走统一判据' }
+
+    # ---- 活体：把两段取到沙箱里跑，只看行为（文本对、行为错 是这一族的常见形态） ----
+    # 判据函数从源码里原样抽出来（不在用例里另写一份），宽限值也从源码里取
+    $hi = $ensRaw.IndexOf('function Test-PredatesWake')
+    $depth = 0; $he = -1; $seen = $false
+    for ($i = $hi; $i -lt $ensRaw.Length; $i++) {
+        $ch = $ensRaw[$i]
+        if ($ch -eq '{') { $depth++; $seen = $true }
+        elseif ($ch -eq '}') { $depth--; if ($seen -and $depth -eq 0) { $he = $i; break } }
+    }
+    if ($he -lt 0) { throw 'Test-PredatesWake 花括号不配对（抽不出来就没法验行为）' }
+    $helper = $ensRaw.Substring($hi, $he - $hi + 1)
+
+    $gm = [regex]::Match($ensRaw, '(?m)^\$killWakeGraceSec\s*=\s*(\d+)\s*$')
+    if (-not $gm.Success) { throw '取不到 $killWakeGraceSec 的值' }
+    $graceVal = [int]$gm.Groups[1].Value
+
+    $tmp = Join-Path $env:TEMP ('dsh_enswake_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    [void](New-Item -ItemType Directory -Path $tmp -Force)
+    $guardDir = Join-Path $tmp 'SessionGuard'
+    [void](New-Item -ItemType Directory -Path $guardDir -Force)
+    $guardExe = Join-Path $guardDir 'SessionGuard.exe'
+    # 守卫拿 ping.exe 的副本冒充：进程名叫 SessionGuard、路径对得上（能被定点杀），
+    # 重拉时无参数启动会立刻自己退出（不会留下挂着的窗口或等 stdin 的进程）
+    Copy-Item (Join-Path $env:SystemRoot 'System32\PING.EXE') $guardExe -Force
+    [IO.File]::WriteAllText((Join-Path $tmp 'wheel-bridge.ps1'), '# stub')
+    $out = Join-Path $tmp 'calls.txt'
+    $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $bridgeDummy = $null
+    $guardDummy = $null
+    $started = @()
+
+    # 真守卫（库外那个反作弊）不在本用例的射程内：先记下来，收尾必须还在
+    $realGuard = @()
+    foreach ($rp in @(Get-Process -Name 'SessionGuard' -ErrorAction SilentlyContinue)) {
+        try { if ($rp.Path -and ($rp.Path -ne $guardExe)) { $realGuard += $rp.Id } } catch { }
+    }
+
+    $startSleep = {
+        $si = New-Object System.Diagnostics.ProcessStartInfo
+        $si.FileName = $psExe
+        $si.Arguments = '-NoProfile -Command "Start-Sleep 300"'
+        $si.UseShellExecute = $false
+        $si.CreateNoWindow = $true
+        return [System.Diagnostics.Process]::Start($si)
+    }
+    $startGuard = {
+        $si = New-Object System.Diagnostics.ProcessStartInfo
+        $si.FileName = $guardExe
+        $si.Arguments = '-n 300 127.0.0.1'
+        $si.UseShellExecute = $false
+        $si.CreateNoWindow = $true
+        return [System.Diagnostics.Process]::Start($si)
+    }
+
+    try {
+        $head = @'
+$appDir = '__SAND__'
+$ErrorActionPreference = 'SilentlyContinue'
+$killWakeGraceSec = __GRACE__
+$global:__mutex = $true
+function Log([string]$m) { [IO.File]::AppendAllText('__OUT__', $m + "`n") }
+function ReadPid([string]$p) { $t = ''; try { if (Test-Path -LiteralPath $p) { $t = (([IO.File]::ReadAllText($p))).Trim() } } catch { }; if ($t -match '^\d+') { return [int]$t } return 0 }
+function ProcAlive([int]$q) { if ($q -le 0) { return $false }; return [bool](Get-Process -Id $q -ErrorAction SilentlyContinue) }
+function Test-Mutex([string]$n) { return [bool]$global:__mutex }
+function StartHiddenCmd([string]$cmd) { [IO.File]::AppendAllText('__OUT__', 'startcmd' + "`n"); return $true }
+function Get-ResumeAgeSec { return [int]$global:__wake }
+'@ -replace '__SAND__', $tmp -replace '__OUT__', $out -replace '__GRACE__', "$graceVal"
+
+        $gSegSbx = $gSegRaw.Replace('Join-Path $env:LOCALAPPDATA ''SessionGuard\SessionGuard.exe''', ('''' + $guardExe + ''''))
+        if ($gSegSbx -notmatch [regex]::Escape($guardExe)) { throw '守卫段没换到沙箱路径（这段改写过，用例得跟着调）' }
+        $runner = [scriptblock]::Create($head + "`n" + $helper + "`n" + $bSegRaw + "`n" + $gSegSbx)
+
+        $forms = @(
+            @{ tag = 'woke';  wake = 30   },   # 刚醒 30 秒 + 两份 beat 都是 3000 秒前 → 只许放过
+            @{ tag = 'awake'; wake = 5000 }    # 醒着 5000 秒 + 同样陈旧的 beat  → 宽限必须失效照旧杀
+        )
+        $global:__wake = 30
+        foreach ($f in $forms) {
+            [IO.File]::WriteAllText($out, '')
+            $beatF = Join-Path $tmp 'wheel-bridge.log'
+            [IO.File]::WriteAllText($beatF, 'beat stub')
+            (Get-Item -LiteralPath $beatF).LastWriteTime = (Get-Date).AddSeconds(-3000)
+            $ghbF = Join-Path $guardDir 'guard-heartbeat.txt'
+            [IO.File]::WriteAllText($ghbF, 'stub')
+            (Get-Item -LiteralPath $ghbF).LastWriteTime = (Get-Date).AddSeconds(-3000)
+
+            if (-not $bridgeDummy -or $bridgeDummy.HasExited) { $bridgeDummy = & $startSleep; Start-Sleep -Milliseconds 500 }
+            if (-not $guardDummy -or $guardDummy.HasExited) { $guardDummy = & $startGuard; Start-Sleep -Milliseconds 600 }
+            [IO.File]::WriteAllText((Join-Path $tmp 'wheel-bridge.pid'), "$($bridgeDummy.Id)")
+
+            $global:__wake = $f.wake   # 注入唤醒年龄（沙箱头的默认值已删，必须显式设）
+            $global:__mutex = $true
+            & $runner
+            Start-Sleep -Milliseconds 500
+
+            $logTxt = [IO.File]::ReadAllText($out)
+            $bridgeAlive = -not $bridgeDummy.HasExited
+            $guardAlive = -not $guardDummy.HasExited
+
+            if ($f.tag -eq 'woke') {
+                if ($bridgeAlive -eq $false) { throw ('刚醒 30 秒、桥的 beat 是睡前那份，巡检照样把桥杀了（白杀）：' + $logTxt) }
+                if ($logTxt -notmatch 'wheel-bridge beat \d+s predates the wake') { throw ('滚轮桥的唤醒档没生效或没留痕（雪崩前的一行日志就是唯一线索）：' + $logTxt) }
+                if ($logTxt -match 'startcmd') { throw ('唤醒宽限生效了却还是把桥重拉了（滚轮会哑几秒 + 钩子重装）：' + $logTxt) }
+                if ($guardAlive -eq $false) { throw ('刚醒 30 秒、守卫心跳是睡前那份，巡检照样把反作弊守卫杀了（白杀，8 秒空窗）：' + $logTxt) }
+                if ($logTxt -notmatch 'SessionGuard heartbeat \d+s predates the wake') { throw ('守卫段的唤醒档没生效或没留痕：' + $logTxt) }
+            }
+            if ($f.tag -eq 'awake') {
+                if ($bridgeAlive) { throw ('醒着 5000 秒、beat 照样陈旧时没杀桥（唤醒宽限失了边界，真卡死就没人管了）：' + $logTxt) }
+                if ($logTxt -notmatch 'wheel-bridge hung') { throw ('桥被杀了却没有 hung 留痕（事后看不出是谁动的手）：' + $logTxt) }
+                if ($logTxt -match 'predates the wake') { throw ('宽限窗口之外还在按「刚睡醒」解释陈旧 beat（宽限常开 = 真卡死永远没人管）：' + $logTxt) }
+                if ($guardAlive) { throw ('守卫心跳陈旧、机器醒着 5000 秒时没杀（真卡死没人管）：' + $logTxt) }
+                if ($logTxt -notmatch 'SessionGuard (restarted|start FAILED)') { throw ('守卫被杀了却没有重拉/失败留痕：' + $logTxt) }
+            }
+        }
+    } finally {
+        foreach ($p in @($bridgeDummy, $guardDummy)) {
+            if ($p -and -not $p.HasExited) { try { & taskkill.exe /PID $p.Id /T /F 2>&1 | Out-Null } catch { } }
+        }
+        # 收尾把沙箱那份 exe 起出来的残留也清掉（只认路径，绝不碰真的守卫）
+        foreach ($rp in @(Get-Process -Name 'SessionGuard' -ErrorAction SilentlyContinue)) {
+            try { if ($rp.Path -eq $guardExe) { & taskkill.exe /PID $rp.Id /T /F 2>&1 | Out-Null } } catch { }
+        }
+        Start-Sleep -Milliseconds 400
+        try { [System.IO.Directory]::Delete($tmp, $true) } catch { }
+    }
+
+    # 用例不许误伤库外那个真守卫
+    foreach ($pid0 in $realGuard) {
+        if (-not (Get-Process -Id $pid0 -ErrorAction SilentlyContinue)) { throw ('用例把真正的反作弊守卫（pid=' + $pid0 + '）杀掉了 —— 判据认错了进程名/路径') }
+    }
+
+    '刚醒 30 秒 + beat 停在睡前 → 桥与守卫都只记一行放过、零杀零重拉；醒着 5000 秒 + 同样陈旧 → 宽限失效、照旧杀并留痕（静态 + 沙箱两形态）'
+} -Hint '症状：每次睡眠唤醒后 ensure-all.log 里出现 wheel-bridge hung (no beat Ns) 或 SessionGuard restarted (heartbeat stale Ns)，而 N 正好是这一觉的长度 —— 机器在睡，不是组件卡死'
