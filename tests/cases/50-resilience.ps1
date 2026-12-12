@@ -2106,3 +2106,96 @@ function Get-ResumeAgeSec { return [int]$global:__wake }
 
     '刚醒 30 秒 + beat 停在睡前 → 桥与守卫都只记一行放过、零杀零重拉；醒着 5000 秒 + 同样陈旧 → 宽限失效、照旧杀并留痕（静态 + 沙箱两形态）'
 } -Hint '症状：每次睡眠唤醒后 ensure-all.log 里出现 wheel-bridge hung (no beat Ns) 或 SessionGuard restarted (heartbeat stale Ns)，而 N 正好是这一觉的长度 —— 机器在睡，不是组件卡死'
+
+Test-Case RES-032 '健壮' '自检（verify.ps1）的守卫段跨睡眠不许假红（绝对年龄里含着机器睡觉的时间）' medium {
+    # 2026-12-12：verify.ps1 的「游戏守卫」段是这一族里最后一块没有唤醒档的判据 —— 它拿
+    # guard-heartbeat.txt 的**绝对年龄**比 600 秒，而机器睡多久这份心跳就停多久：一觉醒来
+    # $gStale 是 78,000 秒，立刻判「已 78,000 秒没恢复，自愈也失败过」，可那时 ensure-all 的
+    # 唤醒宽限（2026-12-11，180 秒）正故意不动它，守卫醒后还要一两分钟才刷心跳。
+    # 真机证据（本轮的 21.8 小时长睡）：机器 12-12 01:06:39 睡下、22:53:36 醒，
+    # guard-heartbeat.txt 到 22:56 才更新 —— 中间那 2.4 分钟里这一段必报红。
+    # 判据：标记写在睡之前时（$gStale -gt $awakeAge），「多久没恢复」只算醒来之后那一段；
+    # 可证伪的那一半必须留着 —— 醒来之后才写的心跳照旧判过期，真卡死照旧红。
+    $root = Get-DshRoot
+    $vRaw = Read-Raw (Join-Path $root 'verify.ps1')
+    $vS = $vRaw.IndexOf('$guardExe = Join-Path $env:LOCALAPPDATA')
+    $vE = $vRaw.IndexOf('Write-Host "== HTTP 接口', [Math]::Max($vS, 0))
+    if ($vS -lt 0 -or $vE -le $vS) { throw 'verify.ps1 里找不到「游戏守卫」段（锚点变了，用例得跟着调）' }
+    $blkRaw = $vRaw.Substring($vS, $vE - $vS)
+    $blk = (($blkRaw -split "`r?`n") | Where-Object { $_.TrimStart() -notlike '#*' }) -join "`n"
+
+    # ---- 静态：形状对不对 ----
+    if ($blk.IndexOf('$awakeAge') -lt 0) { throw '守卫段没有看「机器清醒多久」（跨睡眠后按绝对年龄判必假红）' }
+    if ($blk -notmatch '\$gStale\s+-gt\s+\$awakeAge') { throw '守卫段少了可证伪的那一半（心跳要比「距上次唤醒」还老才算写在睡之前，否则醒来后真卡死也被放过）' }
+    if ($blk.IndexOf('$gJudge = $awakeAge') -lt 0) { throw '标记写在睡之前时没有把判据换成「醒来之后那一段」（宽限只是句注释）' }
+    if ($blk.IndexOf('$gJudge = $awakeAge') -gt $blk.IndexOf('if ($gJudge -gt 600)')) { throw '换判据写在比阈值之后（等于没换，还是拿 78,000 秒判红）' }
+    if ($blk -notmatch '\$gJudge\s+-gt\s+600') { throw '守卫段的 10 分钟阈值没落在「醒来之后那一段」上（有人改回 $gStale 了？）' }
+    if ($blk.IndexOf('guard.pid') -lt 0) { throw '守卫段把 guard.pid 兜底删了（心跳文件从没写过时看不出卡死）' }
+    if ($blk.IndexOf('Bad (') -lt 0) { throw '守卫段没有真卡死的 FAIL 路径（宽限常开 = 真卡死永远没人管）' }
+    if ($blk -notmatch '停在睡之前') { throw '守卫段没有「心跳停在睡之前」的留痕 —— 人看到 78,000 秒仍然会以为守卫坏了' }
+
+    # ---- 活体：把整段取到沙箱里跑，只看行为 ----
+    # 沙箱路径由 head 注入；$awakeAge 从 $global:__awake 每次运行时读（head 里不许写默认值，
+    # 否则第二次形态永远读到那个默认值 —— 12-11 的坑）。
+    $tmp = Join-Path $env:TEMP ('dsh_vguard_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    $guardDir = Join-Path $tmp 'SessionGuard'
+    [void](New-Item -ItemType Directory -Path $guardDir -Force)
+    $guardExe = Join-Path $guardDir 'SessionGuard.exe'
+    [IO.File]::WriteAllText($guardExe, '')   # 只要「装过」这个事实，不启动它
+    $beatF = Join-Path $guardDir 'guard-heartbeat.txt'
+    $out = Join-Path $tmp 'calls.txt'
+    try {
+        $head = @'
+$ErrorActionPreference = 'SilentlyContinue'
+$InstallDir = '__SAND__'
+$awakeAge = [int]$global:__awake
+function Ok([string]$m)   { [IO.File]::AppendAllText('__OUT__', 'OK|' + $m + "`n") }
+function Bad([string]$m)  { [IO.File]::AppendAllText('__OUT__', 'BAD|' + $m + "`n") }
+function Info([string]$m) { [IO.File]::AppendAllText('__OUT__', 'INFO|' + $m + "`n") }
+'@ -replace '__SAND__', $tmp -replace '__OUT__', $out
+        $sbx = $blkRaw.Replace('Join-Path $env:LOCALAPPDATA ''SessionGuard\SessionGuard.exe''', ('''' + $guardExe + ''''))
+        if ($sbx -notmatch [regex]::Escape($guardDir)) { throw '守卫段没换到沙箱路径（这段改写过，用例得跟着调）' }
+        $runner = [scriptblock]::Create($head + "`n" + $sbx)
+
+        $forms = @(
+            @{ tag = 'woke';       wake = 40;   age = 78000 },
+            @{ tag = 'awake';      wake = 5000; age = 78000 },
+            @{ tag = 'afterWake';  wake = 5000; age = 900   },
+            @{ tag = 'noEvidence'; wake = -1;   age = 900   }
+        )
+        foreach ($f in $forms) {
+            [IO.File]::WriteAllText($beatF, 'stub')
+            (Get-Item -LiteralPath $beatF).LastWriteTime = (Get-Date).AddSeconds(-1 * $f.age)
+            [IO.File]::WriteAllText($out, '')
+            $global:__awake = $f.wake
+            & $runner
+            $logTxt = ''
+            try { $logTxt = [IO.File]::ReadAllText($out) } catch { }
+            $badLines = @([regex]::Matches($logTxt, '(?m)^BAD\|.*$'))
+            $hasSleepNote = [bool]($logTxt -match '停在睡之前')
+
+            if ($f.tag -eq 'woke') {
+                # 刚醒 40 秒、心跳停在 21.7 小时前 → 只许 info 放过
+                if ($badLines.Count -gt 0) { throw ('刚醒 40 秒、心跳是睡前那份，自检照样判「自愈也失败」（唤醒后 2 分钟的假红）：' + $logTxt) }
+                if (-not $hasSleepNote) { throw ('守卫段没把「心跳停在睡之前」说出来 —— 人只看到 78,000 秒会以为守卫坏了：' + $logTxt) }
+            }
+            if ($f.tag -eq 'awake') {
+                # 醒着 5000 秒、心跳照样陈旧 → 宽限必须失效
+                if ($badLines.Count -eq 0) { throw ('醒着 5000 秒、心跳 78,000 秒没更新时没红（宽限常开 = 真卡死永远没人管）：' + $logTxt) }
+                if ($logTxt -notmatch '醒来后已') { throw ('红是红了，但没说清「醒来后多久」—— 排障时看不出这是跨睡眠的那一段：' + $logTxt) }
+            }
+            if ($f.tag -eq 'afterWake') {
+                # 心跳比「距上次唤醒」新 = 醒来之后才写的 → 不许被宽限遮住
+                if ($badLines.Count -eq 0) { throw ('心跳是醒来之后写的（900s < 清醒 5000s），却被当成跨睡眠放过 —— 可证伪的那一半丢了：' + $logTxt) }
+            }
+            if ($f.tag -eq 'noEvidence') {
+                # 拿不到唤醒事件（$awakeAge = -1）→ 不许放宽，照旧按绝对年龄判
+                if ($badLines.Count -eq 0) { throw ('拿不到「距上次唤醒」（$awakeAge = -1）时判据被放宽了 —— 换机 / 事件日志缺项就再也抓不到真卡死：' + $logTxt) }
+            }
+        }
+    } finally {
+        try { [System.IO.Directory]::Delete($tmp, $true) } catch { }
+    }
+
+    '标记写在睡之前时只算「醒来之后那一段」（刚醒 40 秒 + 心跳 21.7 小时前 → 只 info 且留痕）；醒着 5000 秒仍陈旧 → 照旧红；醒来后才写的心跳与拿不到唤醒事件两种情形都不许被宽限遮住（静态 + 沙箱四形态）'
+} -Hint '症状：睡眠唤醒后立刻跑 verify.ps1，报「游戏守卫已 78000 秒没恢复，自愈也失败过」，而 guard-heartbeat.txt 过一两分钟就自己刷新了 —— 78000 是这一觉的长度，不是守卫卡死'

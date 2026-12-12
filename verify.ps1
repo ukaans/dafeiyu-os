@@ -310,10 +310,15 @@ if (-not (Test-Path -LiteralPath $guardExe)) {
     }
     $gProcOk = ($guardProcs.Count -gt 0)
     $gBeatOk = ($gAge -ge 0 -and $gAge -le 60)
+    # 睡眠唤醒（2026-12-12）：心跳停在睡前那一刻，`$gAge` 里绝大部分是「机器在睡」而不是
+    # 「守卫没恢复」。可证伪的那一半 —— 心跳比「距上次唤醒」还老 ⇒ 必然写在醒来之前；
+    # 醒来之后才写的心跳照旧判过期（与 verify 的采样段 2026-12-07、ensure-all 2026-12-11 同一套）。
+    $gSlept = ($gAge -ge 0 -and $awakeAge -ge 0 -and $gAge -gt $awakeAge)
     if ($gProcOk) { Ok ("游戏守卫运行中 (pid " + ($guardProcs.Id -join ',') + ")") }
     else { Info "游戏守卫没在跑（ensure-all 每 2 分钟会补一次）" }
     if ($gBeatOk) { Ok ("守卫心跳新鲜（{0:N0} 秒前）" -f $gAge) }
     elseif ($gAge -lt 0) { Info "guard-heartbeat.txt 不存在（守卫从没写过心跳）" }
+    elseif ($gSlept) { Info ("守卫心跳停在睡之前（{0:N0} 秒没更新，而机器清醒才 {1:N0} 秒）—— 唤醒后正常，等 ensure-all 拉" -f $gAge, $awakeAge) }
     else { Info ("守卫心跳已 {0:N0} 秒没更新（>60s 视为卡死，ensure-all 会按 guard.pid 重拉）" -f $gAge) }
 
     if (-not ($gProcOk -and $gBeatOk)) {
@@ -322,15 +327,23 @@ if (-not (Test-Path -LiteralPath $guardExe)) {
         if ($gStale -lt 0 -and (Test-Path -LiteralPath $guardPidF)) {
             try { $gStale = [int]((Get-Date) - (Get-Item -LiteralPath $guardPidF).LastWriteTime).TotalSeconds } catch { $gStale = -1 }
         }
-        if ($gStale -gt 600) {
+        # 「多久没恢复」在跨过一次睡眠后不能拿绝对年龄：一觉 21 小时醒来，$gStale 是 78,000 秒，
+        # 可实际「醒来后还没恢复」只有几十秒，而 ensure-all 的唤醒宽限（180 秒）正故意不动它 ——
+        # 按绝对年龄判就是一句「自愈也失败」的假红（2026-12-12 真机：唤醒 22:53:36，守卫心跳 22:56
+        # 才刷新，前 2.4 分钟里这一段必报红）。标记写在睡之前时，只算醒来之后那一段。
+        $gJudge = $gStale
+        $gJudgeSlept = $false
+        if ($gStale -ge 0 -and $awakeAge -ge 0 -and $gStale -gt $awakeAge) { $gJudge = $awakeAge ; $gJudgeSlept = $true }
+        if ($gJudge -gt 600) {
             $gFail = $null
             $egl = Join-Path $InstallDir 'ensure-all.log'
             if (Test-Path $egl) {
                 $el = @(Get-Content $egl -Tail 200 -Encoding utf8 | Where-Object { $_ -match 'SessionGuard start FAILED' })
                 if ($el.Count -gt 0) { $gFail = $el[-1].Trim() }
             }
-            if ($gFail) { Bad ("游戏守卫已 {0:N0} 秒没恢复，自愈也失败过：{1}" -f $gStale, $gFail) }
-            else { Bad ("游戏守卫已 {0:N0} 秒没恢复（进程={1}，心跳={2}s）—— 这期间开游戏，抽屉可能被误拉起" -f $gStale, $gProcOk, $gAge) }
+            if ($gFail) { Bad ("游戏守卫已 {0:N0} 秒没恢复，自愈也失败过：{1}" -f $gJudge, $gFail) }
+            elseif ($gJudgeSlept) { Bad ("游戏守卫醒来后已 {0:N0} 秒没恢复（心跳停在睡之前，自动宽限已过）—— 这期间开游戏，抽屉可能被误拉起" -f $gJudge) }
+            else { Bad ("游戏守卫已 {0:N0} 秒没恢复（进程={1}，心跳={2}s）—— 这期间开游戏，抽屉可能被误拉起" -f $gJudge, $gProcOk, $gAge) }
         } else {
             Info ("守卫正在恢复中（进程=" + $gProcOk + "，心跳=" + $gAge + "s），10 分钟内不算失败")
         }
