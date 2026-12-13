@@ -2199,3 +2199,159 @@ function Info([string]$m) { [IO.File]::AppendAllText('__OUT__', 'INFO|' + $m + "
 
     '标记写在睡之前时只算「醒来之后那一段」（刚醒 40 秒 + 心跳 21.7 小时前 → 只 info 且留痕）；醒着 5000 秒仍陈旧 → 照旧红；醒来后才写的心跳与拿不到唤醒事件两种情形都不许被宽限遮住（静态 + 沙箱四形态）'
 } -Hint '症状：睡眠唤醒后立刻跑 verify.ps1，报「游戏守卫已 78000 秒没恢复，自愈也失败过」，而 guard-heartbeat.txt 过一两分钟就自己刷新了 —— 78000 是这一觉的长度，不是守卫卡死'
+
+Test-Case RES-033 '健壮' '自检（verify.ps1）的启动链段只判最新一轮，被睡眠打断的那一轮不许判「卡住」' medium {
+    # 2026-12-13：启动链段是「判据只覆盖一半时间窗」这条线剩下的最后一处，两个毛病挨在一起：
+    #   ① 起点是**绝对年龄**：$ageSec 从 start 行算到「现在」，而机器睡多久这一段就白涨多久。
+    #      一轮启动链要跑 15~45 秒（等 explorer 4s + 等抽屉最多 30s），睡眠正好落在中间时
+    #      start 写了、done 没写，醒来 ageSec 是「这一觉的长度」→ 判「卡住了」。
+    #   ② 最新一轮没 done 且 ≤120 秒时用 continue 跳到**上一条**轮次，再把它当成「最近一轮」
+    #      下结论 —— 上一条留着 STILL DOWN 就当场报红，而上一条早被这一轮取代了。
+    #      「建完任务顺手跑一次自检」正好落在这 120 秒里，所以②会真的咬人。
+    # 判据：只判最新一轮；最新一轮没 done 且起点比「距上次唤醒」还老 ⇒ 被睡眠打断，不下结论。
+    # 可证伪的那一半必须留着：醒着的时间比这一轮还长、又过了 120 秒仍没 done 的照旧判卡住；
+    # 时间戳解析不出来（日志格式坏了）也不许吃这个宽限；最新一轮自己带 STILL DOWN 照旧报红。
+    $root = Get-DshRoot
+    $vRaw = Read-Raw (Join-Path $root 'verify.ps1')
+    $vS = $vRaw.IndexOf('$sal = Join-Path $InstallDir ''start-all.log''')
+    $vE = $vRaw.IndexOf('$awl = Join-Path $InstallDir')
+    if ($vS -lt 0 -or $vE -le $vS) { throw 'verify.ps1 里找不到「启动链」段（锚点变了，用例得跟着调）' }
+    $blkRaw = $vRaw.Substring($vS, $vE - $vS)
+    $blk = (($blkRaw -split "`r?`n") | Where-Object { $_.TrimStart() -notlike '#*' }) -join "`n"
+
+    # ---- 静态：形状对不对 ----
+    if ($blk.IndexOf('$rounds[-1]') -lt 0) { throw '启动链段没有「只判最新一轮」——拿旧轮次下结论就是「把历史当现在」' }
+    if ($blk.IndexOf('$i -eq ($rounds.Count - 1)') -ge 0) { throw '启动链段还留着「最新一轮在跑就 continue 到上一条」的回退（会把上一条的结论写成「最近一轮」）' }
+    if ($blk.IndexOf('$awakeAge') -lt 0) { throw '启动链段没有看「机器清醒多久」（跨睡眠后按绝对年龄判必假红）' }
+    if ($blk -notmatch '\$ageSec\s+-gt\s+\$awakeAge') { throw '启动链段少了可证伪的那一半（起点要比「距上次唤醒」还老才算跨过睡眠）' }
+    if ($blk -notmatch '\$roundSlept\s*=\s*\(\s*\$ageKnown') { throw '跨睡眠宽限没有先要求「时间戳解析成功」（日志格式一坏，真卡死会永久变成 info）' }
+    if ($blk -notmatch '\$ageSec\s+-le\s+120') { throw '「这一轮还在跑」的 120 秒闸没了（启动链要跑 15~45 秒，没有这闸每轮都报卡住）' }
+    if ($blk.IndexOf('启动链路最近一轮卡住了') -lt 0) { throw '没有真卡死的 FAIL 路径（宽限常开 = 真卡死永远没人管）' }
+    if ($blk.IndexOf('跨过了一次睡眠') -lt 0) { throw '没有「被睡眠打断」的留痕 —— 人看到一串旧轮次仍然会以为启动链坏了' }
+
+    # ---- 活体：整段取到沙箱里跑，只看行为（$awakeAge 由 head 每次从注入值读，head 里不许写默认值） ----
+    $tmp = Join-Path $env:TEMP ('dsh_salchain_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    [void](New-Item -ItemType Directory -Path $tmp -Force)
+    $logf = Join-Path $tmp 'start-all.log'
+    $out = Join-Path $tmp 'calls.txt'
+    try {
+        $head = @'
+$ErrorActionPreference = 'SilentlyContinue'
+$InstallDir = '__SAND__'
+$awakeAge = [int]$global:__awake
+function Ok([string]$m)   { [IO.File]::AppendAllText('__OUT__', 'OK|' + $m + "`n") }
+function Bad([string]$m)  { [IO.File]::AppendAllText('__OUT__', 'BAD|' + $m + "`n") }
+function Info([string]$m) { [IO.File]::AppendAllText('__OUT__', 'INFO|' + $m + "`n") }
+'@ -replace '__SAND__', $tmp -replace '__OUT__', $out
+        $runner = [scriptblock]::Create($head + "`n" + $blkRaw)
+        $now = Get-Date
+        $enc = New-Object System.Text.UTF8Encoding($false)
+        $T = { param([int]$s, [string]$x) $now.AddSeconds(-1 * $s).ToString('yyyy-M-d H:mm:ss') + '  ' + $x }
+
+        $forms = @(
+            # 刚醒 40 秒，最新一轮起点在 10 小时前、没 done、也没有 STILL DOWN
+            @{ tag = 'woke'; awake = 40; lines = @((& $T 36900 'start: appDir=C:\x'), (& $T 36880 'lively: already running')) },
+            # 同一条日志，但机器已经醒着 99999 秒（比这一轮还老）→ 宽限必须失效
+            @{ tag = 'hung'; awake = 99999; lines = @((& $T 36900 'start: appDir=C:\x'), (& $T 36880 'lively: already running')) },
+            # 最新一轮在跑（30 秒前），上一条是 10 分钟前那轮且留着 STILL DOWN — 不许拿上一条下结论
+            @{ tag = 'inflight'; awake = 99999; lines = @((& $T 600 'start: appDir=C:\x'), (& $T 595 'drawer: STILL DOWN after start'), (& $T 590 'agent: up'), (& $T 590 'done'), (& $T 30 'start: appDir=C:\x'), (& $T 28 'lively: already running')) },
+            # 正常一轮
+            @{ tag = 'done'; awake = 99999; lines = @((& $T 600 'start: appDir=C:\x'), (& $T 598 'lively: already running'), (& $T 596 'drawer: already running'), (& $T 594 'agent: already up'), (& $T 594 'done')) },
+            # 时间戳解析不出来 → 不许吃跨睡眠宽限
+            @{ tag = 'badstamp'; awake = 40; lines = @('XXXX-1-1 99:99:99  start: appDir=C:\x', 'XXXX-1-1 99:99:99  lively: already running') },
+            # 最新一轮自己带 STILL DOWN（真失败）→ 不许被「还在跑」吞掉
+            @{ tag = 'downNewest'; awake = 99999; lines = @((& $T 30 'start: appDir=C:\x'), (& $T 20 'drawer: STILL DOWN after start')) }
+        )
+        foreach ($f in $forms) {
+            [IO.File]::WriteAllLines($logf, [string[]]$f.lines, $enc)
+            [IO.File]::WriteAllText($out, '')
+            $global:__awake = $f.awake
+            & $runner
+            $txt = ''
+            try { $txt = [IO.File]::ReadAllText($out) } catch { }
+            $bad = @([regex]::Matches($txt, '(?m)^BAD\|.*$'))
+
+            if ($f.tag -eq 'woke') {
+                if ($bad.Count -gt 0) { throw ('刚醒 40 秒、最新一轮起点在睡之前，自检照样判「启动链路卡住了」：' + $txt) }
+                if ($txt -notmatch '跨过了一次睡眠') { throw ('没把「被睡眠打断」说出来 —— 人只看到一串旧轮次会以为启动链坏了：' + $txt) }
+            }
+            if ($f.tag -eq 'hung') {
+                if ($bad.Count -eq 0) { throw ('醒着 99999 秒、最新一轮 36900 秒还没 done 时没红（宽限常开 = 真卡死永远没人管）：' + $txt) }
+                if ($txt -notmatch '卡住了') { throw ('红是红了，但没说是「卡住」：' + $txt) }
+            }
+            if ($f.tag -eq 'inflight') {
+                if ($bad.Count -gt 0) { throw ('最新一轮正在跑，却拿上一条轮次的 STILL DOWN 报了红：' + $txt) }
+                if ($txt -match '走到 done') { throw ('最新一轮还在跑，结论里却说「最近一轮走到 done」—— 那是上一条轮次：' + $txt) }
+                if ($txt -notmatch '还在跑') { throw ('没有说清「最新一轮还在跑」：' + $txt) }
+            }
+            if ($f.tag -eq 'done') {
+                if ($bad.Count -gt 0) { throw ('正常一轮（走完 done）被判失败：' + $txt) }
+                if ($txt -notmatch '^OK\|启动链路最近一轮走到 done') { throw ('正常一轮没报 Ok：' + $txt) }
+            }
+            if ($f.tag -eq 'badstamp') {
+                if ($bad.Count -eq 0) { throw ('时间戳解析不出来时判据被放宽了（日志格式坏掉就再也抓不到卡死）：' + $txt) }
+            }
+            if ($f.tag -eq 'downNewest') {
+                if ($bad.Count -eq 0) { throw ('最新一轮自己带着 STILL DOWN，却被「还在跑」吞掉：' + $txt) }
+                if ($txt -notmatch 'STILL DOWN') { throw ('红了但没带 STILL DOWN 原文：' + $txt) }
+            }
+        }
+    } finally {
+        try { [System.IO.Directory]::Delete($tmp, $true) } catch { }
+    }
+
+    '只判最新一轮（上一条的 STILL DOWN 不再冒充「最近一轮」）；起点早于唤醒时刻 → 只 info 并留痕；醒够久仍没 done / 时间戳坏掉 / 最新一轮自己 STILL DOWN 三种照旧红（静态 + 沙箱六形态）'
+} -Hint '症状：建完任务 15 秒内跑 verify.ps1，报「启动链路最近一轮卡住了」或「有 STILL DOWN」，可那一刻启动链正在跑；或睡眠落在启动链中间，醒来报「卡住」而 ensure-all 早已把四件套补齐'
+
+Test-Case RES-034 '健壮' '延迟红线认得「机器刚醒」：冷 I/O 不算代理抖动，醒够了照旧判红' medium {
+    # 2026-12-13：本轮唯一的真失败是 RUN-007（最慢 218ms / 复跑一次 278ms，红线 200ms）。
+    # 查 dsh-agent.log 后不是代理里多了同步慢调用，而是**唤醒后的冷 I/O**：
+    #   12-12 22:53:36 唤醒 → 22:53:50 那次 /state.js 11875ms
+    #   12-13 11:32:21 唤醒 → 11:32:32 6922ms、11:32:56 9484ms，之后 1422→672→203→… 逐轮衰减
+    # 慢的那几次 cache=0 列表里 web / bal 有的有、有的没有 → 与「余额探测」「3080 探测」无关，
+    # 整机页面要重新从休眠文件换回来。这与 §8-47/50/51/52 是同一族：判据不认识刚醒。
+    # 判据：红线不动（200ms 不动），只在「醒着不到 900 秒」时把结论降成 warn 并写清「刚醒 N 秒」；
+    # 醒满 900 秒还超线、或拿不到唤醒信息（$null）⇒ 照旧 fail —— 这三条必须留着，否则宽限常开。
+    $root = Get-DshRoot
+    $runRaw = Read-Raw (Join-Path $root 'tests\cases\40-runtime.ps1')
+    $libRaw = Read-Raw (Join-Path $root 'tests\lib\DshTest.ps1')
+
+    # ---- 静态：宽限的边界与接线 ----
+    if ($libRaw -notmatch '\$script:DshLatencyGraceSec\s*=\s*900') { throw '延迟宽限没有 900 秒常量（写死在别处就没人能核）' }
+    if ($libRaw -notmatch '\$script:DshLatencyGraceSec\s+-gt\s+0') { throw '宽限常量没被函数读到（改成 0 也挡不住，等于常开）' }
+    if ($libRaw.IndexOf('function Get-DshLatencyVerdict') -lt 0) { throw '没有 Get-DshLatencyVerdict（判据散落在各个用例里，改一处漏两处）' }
+    foreach ($id in @('RUN-004', 'RUN-007')) {
+        $s = $runRaw.IndexOf('Test-Case ' + $id + ' ')
+        if ($s -lt 0) { throw ($id + ' 不见了') }
+        $e = $runRaw.IndexOf('Test-Case ', $s + 20)
+        if ($e -le $s) { $e = $runRaw.Length }
+        $blk = $runRaw.Substring($s, $e - $s)
+        if ($blk.IndexOf('Get-DshLatencyVerdict') -lt 0) { throw ($id + ' 没用统一判据（还在一刀切 >200ms 就红）') }
+        if ($blk -notmatch '-limit\s+200') { throw ($id + ' 把 200ms 红线改掉了（红线本身不许动）') }
+        if ($blk -notmatch '\$lv\.Status\s+-eq\s+''fail''') { throw ($id + ' 的 FAIL 路径没走判据（自己另比一次 >200ms 就等于宽限白加）') }
+        $badThrow = @(($blk -split "`r?`n") | Where-Object { $_ -match 'throw' -and $_ -match '-gt\s*200' })
+        if ($badThrow.Count -gt 0) { throw ($id + ' 还有一行是「>200ms 就直接 throw」（判据接线被绕过去了）：' + $badThrow[0].Trim()) }
+        if ($blk.IndexOf('throw') -lt 0) { throw ($id + ' 没有 FAIL 路径（宽限常开 = 真抖动永远没人管）') }
+    }
+
+    # ---- 活体：纯函数六形态（宽限的两侧边界都要咬住） ----
+    $cases = @(
+        @{ tag = '快';            ms = 150; awake = @{ Seconds = 40 };   want = 'ok' },
+        @{ tag = '正好 200';      ms = 200; awake = @{ Seconds = 40 };   want = 'ok' },
+        @{ tag = '刚醒 40 秒';    ms = 201; awake = @{ Seconds = 40 };   want = 'warn' },
+        @{ tag = '刚醒 899 秒';   ms = 201; awake = @{ Seconds = 899 };  want = 'warn' },
+        @{ tag = '醒满 900 秒';   ms = 201; awake = @{ Seconds = 900 };  want = 'fail' },
+        @{ tag = '醒着 5000 秒';  ms = 201; awake = @{ Seconds = 5000 }; want = 'fail' },
+        @{ tag = '拿不到唤醒';    ms = 201; awake = $null;               want = 'fail' }
+    )
+    foreach ($c in $cases) {
+        $v = Get-DshLatencyVerdict -ms $c.ms -limit 200 -awake $c.awake -what '/t.js'
+        if ($v.Status -ne $c.want) {
+            throw ('「' + $c.tag + '」被判成 ' + $v.Status + '（应为 ' + $c.want + '）：' + $v.Why)
+        }
+    }
+    $w = Get-DshLatencyVerdict -ms 500 -limit 200 -awake @{ Seconds = 120 }
+    if ($w.Why -notmatch '刚醒 120 秒') { throw ('warn 里没说清「刚醒多久」—— 人还是分不出冷 I/O 与真抖动：' + $w.Why) }
+
+    '超线 + 醒着 <900 秒 ⇒ warn 且写明「刚醒 N 秒」；200ms 不动、醒满 900 秒 / 拿不到唤醒信息照旧 fail；RUN-004 与 RUN-007 都接了这条判据（静态 + 七形态活体）'
+} -Hint '症状：昨晚跑夜间自检报「state.js 最慢 218ms（明细 218,190,13,13,12）」，而 dsh-agent.log 里同一时段的慢请求全在唤醒后十几分钟内、cache=0 列表里没有共同的那一项 —— 是机器刚从休眠回来，不是代理多了同步慢调用'

@@ -97,6 +97,26 @@ function Get-DshAwake {
     return $script:DshAwakeCache
 }
 
+# ---------------------------------------------------------------- 延迟红线的唤醒宽限
+
+# 为什么（2026-12-13）：机器从长睡里回来，代理进程的页面要重新从休眠文件换回内存，头几分钟
+# 每个 /state.js 都可能是 150ms~12s（真机：12-12 22:53:36 唤醒、22:53:50 那次 11875ms；
+# 12-13 11:32:21 唤醒、11:32:32 那次 6922ms，11:32:56 还有一条 9484ms）。那不是代理里有
+# 同步慢调用，是整机冷 I/O —— 与 §8-47/50/51/52 同一族的「判据不认识刚醒」。
+# 所以红线本身不动（200ms 不动，超了就是超了），只在**机器醒着还不到 900 秒**时把结论降成
+# warn，并把「清醒多久」写进 detail：人一眼看得出这条是被唤醒污染的，不用回去翻代码。
+# 可证伪的那一半：醒满 900 秒还超线 ⇒ 照旧 fail。
+$script:DshLatencyGraceSec = 900
+function Get-DshLatencyVerdict([int]$ms, [int]$limit = 200, $awake = 'auto', [string]$what = '/state.js') {
+    if ($ms -le $limit) { return @{ Status = 'ok'; Why = '' } }
+    $aw = $null
+    if ($awake -eq 'auto') { $aw = Get-DshAwake } else { $aw = $awake }
+    $why = ($what + ' ' + $ms + 'ms 超过 ' + $limit + 'ms 红线')
+    if ($aw -and $script:DshLatencyGraceSec -gt 0 -and $aw.Seconds -lt $script:DshLatencyGraceSec) {
+        return @{ Status = 'warn'; Why = ($why + '，但机器刚醒 ' + $aw.Seconds + ' 秒（冷 I/O 未预热）—— 这一段不算抖动') }
+    }
+    return @{ Status = 'fail'; Why = $why }
+}
 function Read-FirstBytes([string]$path, [int]$n = 4) {
     $fs = [System.IO.File]::Open($path, 'Open', 'Read', 'ReadWrite')
     try {

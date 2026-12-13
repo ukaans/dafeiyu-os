@@ -410,10 +410,11 @@ if (Test-Path $sal) {
     # 「末尾 N 行里出现过 STILL DOWN 就失败」是假红制造机：一轮启动只写 4~6 行，末 12 行
     # 里能同时躺着两轮多，一次失败会连着红好几轮。历史上有两条（11-05 21:47、11-14 0:38），
     # 之后几十轮全是 done —— 按老写法只要它还留在窗口里就一直报。与 RES-008 同一套判据：
-    # 按 "start: appDir=" 切轮次，只看最近一轮能判的：
-    #   有 done              → 成功，再确认这一轮没有 STILL DOWN
-    #   没 done 且 ≤120s     → 这一轮还在跑，跳过
-    #   没 done 且 >120s     → 卡住（11-05 那次 start-all.vbs 漏 Dim 就是这个形状）
+    # 按 "start: appDir=" 切轮次，**只看最新一轮**：
+    #   有 done                → 成功，再确认这一轮没有 STILL DOWN
+    #   没 done 且起点在睡之前    → 被睡眠打断，不下结论（2026-12-13）
+    #   没 done 且 ≤120s        → 这一轮还在跑，跳过
+    #   没 done 且 >120s        → 卡住（11-05 那次 start-all.vbs 漏 Dim 就是这个形状）
     $sl = @(Get-Content $sal -Tail 300 -Encoding utf8)
     $rounds = @(); $cur = $null
     foreach ($l in $sl) {
@@ -424,30 +425,37 @@ if (Test-Path $sal) {
     if ($rounds.Count -eq 0) {
         Info "start-all.log 里没有轮次标记（start: appDir=），无从判断启动链"
     } else {
-        $verdict = $null
-        for ($i = $rounds.Count - 1; $i -ge 0; $i--) {
-            $r = @($rounds[$i])
-            $ageSec = 999999.0
-            if ($r[0] -match '^(\d{4}-\d{1,2}-\d{1,2}\s+\d{1,2}:\d{2}:\d{2})') {
-                # 小时不补零（11-14 那轮写的是 0:38:35），格式串用单字符 M/H
-                try { $ageSec = ((Get-Date) - [datetime]::ParseExact($matches[1], 'yyyy-M-d H:mm:ss', $null)).TotalSeconds } catch { $ageSec = 999999.0 }
-            }
-            $hasDone = [bool]($r -match 'done\s*$')
-            if (-not $hasDone -and $i -eq ($rounds.Count - 1) -and $ageSec -le 120) { continue }
-            $verdict = $r
-            break
+        # 只判**最新一轮**。旧轮次已被更新的启动取代，拿它下结论就是「把历史当现在」：
+        # 2026-12-13 之前，最新一轮没 done 且 ≤120 秒时会 `continue` 到上一条，然后把**上一条**
+        # 的结论写成「最近一轮走到 done」；上一条若留着 STILL DOWN 还会当场报红 —— 而真正那一轮
+        # 正在跑（「建完后顺手跑一次自检」正好落在这 120 秒里）。
+        $r = @($rounds[-1])
+        $ageSec = 999999.0
+        $ageKnown = $false
+        if ($r[0] -match '^(\d{4}-\d{1,2}-\d{1,2}\s+\d{1,2}:\d{2}:\d{2})') {
+            # 小时不补零（11-14 那轮写的是 0:38:35），格式串用单字符 M/H
+            try {
+                $ageSec = ((Get-Date) - [datetime]::ParseExact($matches[1], 'yyyy-M-d H:mm:ss', $null)).TotalSeconds
+                $ageKnown = $true
+            } catch { $ageSec = 999999.0; $ageKnown = $false }
         }
-        if (-not $verdict) {
+        $hasDone = [bool]($r -match 'done\s*$')
+        # 「多久没走到 done」在跨过一次睡眠后不能拿绝对年龄比（与 §8-47 采样段、§8-52 守卫段
+        # 同一条可证伪判据）：一觉 10 小时醒来，$ageSec 是 36,000 秒，可这一轮只跑了十几秒就被
+        # 系统断开（start 写了、done 没写）。起点比「距上次唤醒」还老 ⇒ 必然跨过睡眠 ⇒ 不下结论。
+        # 时间戳解析不出来时不放这个宽限（$ageKnown = $false）—— 否则日志格式一坏，真卡死就永久变成 info。
+        $roundSlept = ($ageKnown -and $awakeAge -ge 0 -and $ageSec -gt $awakeAge)
+        $down = @($r -match 'STILL DOWN')
+        if ($down.Count -gt 0) {
+            Bad ("启动链路最近一轮有 STILL DOWN：" + $down[-1])
+        } elseif (-not $hasDone -and $roundSlept) {
+            Info ("启动链路最近一轮跨过了一次睡眠（起点 {0:N0} 秒前，机器只清醒了 {1:N0} 秒，没走到 done）—— 被睡眠打断，本轮不下结论" -f $ageSec, $awakeAge)
+        } elseif (-not $hasDone -and $ageSec -le 120) {
             Info "启动链路最近一轮还在跑（≤120 秒未到 done，本轮不下结论）"
+        } elseif (-not $hasDone) {
+            Bad ("启动链路最近一轮卡住了（没走到 done，已有 {0:N0} 秒，wscript 可能弹着模态框）：{1}" -f $ageSec, $r[-1])
         } else {
-            $down = @($verdict -match 'STILL DOWN')
-            if ($down.Count -gt 0) {
-                Bad ("启动链路最近一轮有 STILL DOWN：" + $down[-1])
-            } elseif (-not [bool]($verdict -match 'done\s*$')) {
-                Bad ("启动链路最近一轮卡住了（没走到 done，wscript 可能弹着模态框）：" + $verdict[-1])
-            } else {
-                Ok ("启动链路最近一轮走到 done，无 STILL DOWN（本轮 " + $verdict.Count + " 行 / 窗口内 " + $rounds.Count + " 轮）")
-            }
+            Ok ("启动链路最近一轮走到 done，无 STILL DOWN（本轮 " + $r.Count + " 行 / 窗口内 " + $rounds.Count + " 轮）")
         }
     }
 } else { Info "start-all.log 不存在（还没通过计划任务启动过）" }
