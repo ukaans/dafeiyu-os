@@ -2355,3 +2355,106 @@ Test-Case RES-034 '健壮' '延迟红线认得「机器刚醒」：冷 I/O 不�
 
     '超线 + 醒着 <900 秒 ⇒ warn 且写明「刚醒 N 秒」；200ms 不动、醒满 900 秒 / 拿不到唤醒信息照旧 fail；RUN-004 与 RUN-007 都接了这条判据（静态 + 七形态活体）'
 } -Hint '症状：昨晚跑夜间自检报「state.js 最慢 218ms（明细 218,190,13,13,12）」，而 dsh-agent.log 里同一时段的慢请求全在唤醒后十几分钟内、cache=0 列表里没有共同的那一项 —— 是机器刚从休眠回来，不是代理多了同步慢调用'
+Test-Case RES-035 '健壮' '自检（verify.ps1）的「代理心跳与端口」段认睡眠唤醒：醒来十几秒内不许报「连不上」' medium {
+    # 2026-12-14：这一族（判据把绝对年龄 / 绝对可达当成「现在」）最后一段没人管的就是
+    # verify.ps1 的「代理心跳与端口」—— 心跳 `$hbAge -le 45` 一刀切、端口 `Test-Tcp 600` 一刀切。
+    # 真机证据（本轮自动化就是在唤醒后 13 秒起跑的）：12-13 23:20:32 睡下、12-14 21:07:23 醒，
+    #   agent-watch.log 21:07:36（+13 秒）记 `agent unhealthy #1 pid=13240 alive=True hb=True port=False`
+    #   —— 进程在、心跳新鲜，400ms 的 TCP 探测就是打不住；dsh-agent.log 同一时刻第一次
+    #   /state.js 6516ms，到 21:08:13 才回到 46ms。旧写法落在这个窗口里必报
+    #   「127.0.0.1:17433 连不上（代理没监听）」→ 退出码 1，而代理完全正常。
+    # 判据：①静态 —— 段里必须看 $awakeAge；必须有可证伪的那一半（$hbAge -gt $awakeAge ⇒
+    #   心跳必然写在醒来之前）；宽限必须有 120 秒边界；端口宽限必须同时要求「进程在」
+    #   （$agentAlive）；两条真 FAIL 路径（心跳过期 / 连不上）都不许删。
+    #   ②沙箱七形态（整段抽出来跑，$awakeAge / $agentAlive / Test-Tcp 由 sandbox 注入、心跳现造）。
+    $root = Get-DshRoot
+    $vRaw = Read-Raw (Join-Path $root 'verify.ps1')
+    $vS = $vRaw.IndexOf('$hbFresh = $false')
+    $vE = $vRaw.IndexOf('Write-Host "== 游戏守卫')
+    if ($vS -lt 0 -or $vE -le $vS) { throw 'verify.ps1 里找不到「代理心跳与端口」段（锚点变了，用例得跟着调）' }
+    $blkRaw = $vRaw.Substring($vS, $vE - $vS)
+    $blk = (($blkRaw -split "`r?`n") | Where-Object { $_.TrimStart() -notlike '#*' }) -join "`n"
+
+    # ---- 静态：宽限的形状 ----
+    if ($blk.IndexOf('$awakeAge') -lt 0) { throw '「代理心跳与端口」段没看「机器清醒多久」（跨睡眠后按绝对年龄判必假红）' }
+    if ($blk -notmatch '\$hbAge\s+-gt\s+\$awakeAge') { throw '心跳宽限少了可证伪的那一半（心跳要比「距上次唤醒」还老才算写在睡之前）' }
+    if ($blk -notmatch '\$awakeAge\s+-le\s+120') { throw '宽限没有 120 秒边界（常开 = 真假死永远被 info 吞掉）' }
+    if ($blk.IndexOf('$agentAlive') -lt 0) { throw '端口宽限没要求「代理进程在」（进程死了也照样放过）' }
+    if ($blk.IndexOf('心跳过期') -lt 0) { throw '心跳的真 FAIL 路径没了（宽限常开 = 真假死没人管）' }
+    if ($blk.IndexOf('连不上（代理没监听）') -lt 0) { throw '端口的真 FAIL 路径没了（宽限常开 = 真没监听没人管）' }
+    if ($blk.IndexOf('$tcpOk') -lt 0) { throw '端口探测结果没落到变量上（拿不到结果就分不出该红还是该放过）' }
+
+    # ---- 活体：整段取到沙箱里跑，只看行为 ----
+    $tmp = Join-Path $env:TEMP ('dsh_agenthb_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    [void](New-Item -ItemType Directory -Path $tmp -Force)
+    $hbf = Join-Path $tmp 'dsh-agent.hb'
+    $out = Join-Path $tmp 'calls.txt'
+    try {
+        $head = @'
+$ErrorActionPreference = 'SilentlyContinue'
+$InstallDir = '__SAND__'
+$AgentPort = 17433
+$awakeAge = [int]$global:__awake
+$agentAlive = [bool]$global:__alive
+function Test-Tcp([int]$p, [int]$ms = 400) { return [bool]$global:__tcp }
+function Ok([string]$m)   { [IO.File]::AppendAllText('__OUT__', 'OK|' + $m + "`n") }
+function Bad([string]$m)  { [IO.File]::AppendAllText('__OUT__', 'BAD|' + $m + "`n") }
+function Info([string]$m) { [IO.File]::AppendAllText('__OUT__', 'INFO|' + $m + "`n") }
+'@ -replace '__SAND__', $tmp -replace '__OUT__', $out
+        $runner = [scriptblock]::Create($head + "`n" + $blkRaw)
+
+        $forms = @(
+            @{ tag = 'ok';          hb = 5;     awake = 99999; alive = $true;  tcp = $true },
+            @{ tag = 'wokehb';      hb = 30000; awake = 40;    alive = $true;  tcp = $true },
+            @{ tag = 'hungHB';      hb = 300;   awake = 99999; alive = $true;  tcp = $true },
+            @{ tag = 'portwoke';    hb = 5;     awake = 40;    alive = $true;  tcp = $false },
+            @{ tag = 'portdead';    hb = 5;     awake = 40;    alive = $false; tcp = $false },
+            @{ tag = 'portexpired'; hb = 5;     awake = 5000;  alive = $true;  tcp = $false },
+            @{ tag = 'portnoawake'; hb = 5;     awake = -1;    alive = $true;  tcp = $false }
+        )
+        $enc = New-Object System.Text.UTF8Encoding($false)
+        foreach ($f in $forms) {
+            [IO.File]::WriteAllText($hbf, 'x', $enc)
+            (Get-Item $hbf).LastWriteTime = (Get-Date).AddSeconds(-1 * $f.hb)
+            [IO.File]::WriteAllText($out, '')
+            $global:__awake = $f.awake
+            $global:__alive = $f.alive
+            $global:__tcp = $f.tcp
+            & $runner
+            $txt = ''
+            try { $txt = [IO.File]::ReadAllText($out) } catch { }
+            $bad = @([regex]::Matches($txt, '(?m)^BAD\|.*$'))
+
+            if ($f.tag -eq 'ok') {
+                if ($bad.Count -gt 0) { throw ('心跳 5 秒前、端口通，却报了失败：' + $txt) }
+                if ($txt -notmatch '(?m)^OK\|心跳新鲜') { throw ('正常态没报「心跳新鲜」：' + $txt) }
+                if ($txt -notmatch '(?m)^OK\|127\.0\.0\.1:17433 可连接') { throw ('端口通却没报可连接：' + $txt) }
+            }
+            if ($f.tag -eq 'wokehb') {
+                if ($bad.Count -gt 0) { throw ('刚醒 40 秒、心跳停在睡之前，自检照样判「心跳过期」：' + $txt) }
+                if ($txt -notmatch '停在睡之前') { throw ('没把「心跳停在睡之前」说出来，人还是分不出冷启动与假死：' + $txt) }
+            }
+            if ($f.tag -eq 'hungHB') {
+                if ($bad.Count -eq 0) { throw ('醒着 99999 秒、心跳 300 秒没更新时没红（宽限常开 = 真假死没人管）：' + $txt) }
+                if ($txt -notmatch '心跳过期') { throw ('红了但没说是心跳过期：' + $txt) }
+            }
+            if ($f.tag -eq 'portwoke') {
+                if ($bad.Count -gt 0) { throw ('刚醒 40 秒、进程在且心跳新鲜，端口一次没连上就判失败（真机 +13 秒正是这个形状）：' + $txt) }
+                if ($txt -notmatch '连不上，但机器才醒') { throw ('放过端口失败时没说清原因：' + $txt) }
+            }
+            if ($f.tag -eq 'portdead') {
+                if ($bad.Count -eq 0) { throw ('代理进程已死、端口连不上，却被唤醒宽限吞掉：' + $txt) }
+            }
+            if ($f.tag -eq 'portexpired') {
+                if ($bad.Count -eq 0) { throw ('醒着 5000 秒、端口还是连不上，宽限必须失效：' + $txt) }
+            }
+            if ($f.tag -eq 'portnoawake') {
+                if ($bad.Count -eq 0) { throw ('拿不到唤醒事件（$awakeAge=-1）时判据被放宽了：' + $txt) }
+            }
+        }
+    } finally {
+        try { [System.IO.Directory]::Delete($tmp, $true) } catch { }
+    }
+
+    '心跳停在睡之前只 info 并留痕；端口在「刚醒 120 秒内 + 进程在 + 心跳有证据」时放过；醒过 120 秒 / 进程已死 / 拿不到唤醒事件三种照旧红（静态 7 条 + 沙箱七形态）'
+} -Hint '症状：从睡眠唤醒后十几秒内跑 verify.ps1（夜间自动化正是这个时机），报「127.0.0.1:17433 连不上（代理没监听）」或「心跳过期（几万秒）」，而 agent-watch.log 同一时刻记的是 alive=True hb=True port=False —— 进程在、心跳新鲜，只是冷启动的头几十秒打不住 600ms 探测'

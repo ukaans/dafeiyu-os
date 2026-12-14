@@ -167,7 +167,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1 -Intrusive
 | RUN-017 | **兜底巡检自己在转吗**：整条自愈链只有一个定时驱动（计划任务 `DesktopPage Ensure` 每 2 分钟跑 `ensure-all.vbs`，抽屉/代理/看门狗/两个采样/滚轮桥/dock 宿主/守卫全靠它补），它既没有心跳、也只在「动手」时才写一行日志，而 `verify.ps1` 的任务段只看「存在且已启用」。判据分两半：①装机侧 —— `install.ps1` 建完任务后必须 `Set-ScheduledTask` 归一调度（`-AllowStartIfOnBatteries` / `-StartWhenAvailable`），否则 `schtasks /create` 的默认「只在交流电下启动」会让笔记本一拔电就整链静默停摆（本机 2026-12-08 实测 `DisallowStartIfOnBatteries=True` / `StartWhenAvailable=False`，对照 `DesktopPage Autostart` 三个值全反）；②运行侧 —— 本机任务的 `LastRunTime` 距今 ≤900s（这段若比机器清醒时长还长只记 info，睡眠不算停摆）、`LastTaskResult` ∈ {0, 267009}、`DisallowStartIfOnBatteries` 必须为假。命中只报 `warn`（挂 §8-48） |
 | RUN-018 | **登录启动链本身起得来吗**：`DesktopPage Autostart` 是整条链唯一的入口，它被禁用 / 触发器被关 / 动作指向的文件没了（仓库或安装目录搬过家）/ 调度退回「只在交流电下启动」，登录后屏幕上什么都不会变，而 `verify.ps1` 只报「已注册（Ready）」—— 与 `RUN-017` 同族，坏在入口而不是驱动者。判据：两个任务逐个查 `State` 不是 `Disabled`、动作参数里的 `.vbs` 落地文件必须存在（本机两处不对称：`Autostart` 带引号、`Ensure` 不带，正则要两种都认）、`DisallowStartIfOnBatteries` / `StopIfGoingOnBatteries` 为假、至少一个启用的触发器、`Autostart` 的 `LastTaskResult` ∈ {0, 267009, 267011}。命中只报 `warn`（挂 §8-48，2026-12-09） |
 
-### 50-resilience · 健壮性与容量（34 条）
+### 50-resilience · 健壮性与容量（35 条）
 | 编号 | 查什么 |
 |---|---|
 | RES-001 | `wheel.log` / `dsh-run.log` **有 256KB 轮转**（查写入方代码里的阈值 + `FileMove`/`Move-Item` 改名，不只看尺寸）+ 未超 1MB |
@@ -204,6 +204,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1 -Intrusive
 | RES-032 | **自检（`verify.ps1`）的守卫段跨睡眠不许假红**：`verify.ps1` 的「游戏守卫」段是这一族最后一块没有唤醒档的判据 —— 它拿 `guard-heartbeat.txt` 的**绝对年龄**比 600 秒，而机器睡多久这份心跳就停多久。真机证据（2026-12-12 的 21.8 小时长睡）：机器 01:06:39 睡下、22:53:36 醒，心跳到 22:56 才刷新，那 2.4 分钟里这一段会报「已 78,000 秒没恢复，自愈也失败过」，而 `ensure-all` 的唤醒宽限（2026-12-11，180 秒）正故意不动它。判据：①静态 —— 必须看 `$awakeAge`、必须有可证伪的那一半（`$gStale -gt $awakeAge` ⇒ 标记必然写在醒来之前）、必须把判据换成 `$gJudge = $awakeAge` 且写在`if ($gJudge -gt 600)` 之前（阈值口径不许退回绝对年龄）、`guard.pid` 兜底与 `Bad (` 失败路径都不许删、必须留「停在睡之前」的文案；②沙箱四形态（把整段抽出来跑，`$awakeAge` 由 `$global` 注入）—— 刚醒 40 秒 + 心跳 78,000 秒前 → 只 info 且留痕；醒着 5,000 秒 + 同样陈旧 → 照旧红且说清「醒来后已」；心跳 900 秒（比清醒时长新，即醒来后才写的）→ 不许被宽限遮住；拿不到唤醒事件（`$awakeAge = -1`）→ 不许放宽（2026-12-12） |
 | RES-033 | **自检（`verify.ps1`）的启动链段只判最新一轮，被睡眠打断的那一轮不许判「卡住」**：这一段的起点是**绝对年龄**（`$ageSec` 从 `start:` 行算到「现在」，机器睡多久就白涨多久），而且最新一轮没 done 且 ≤120 秒时用 `continue` 跳到**上一条**轮次、再把上一条的结论写成「最近一轮」—— 上一条留着 `STILL DOWN` 就当场报红，而真正那一轮正在跑（「建完计划任务顺手跑一次自检」正好落在这 120 秒里）。判据：①静态 —— 必须只取 `$rounds[-1]`、不许再有 `$i -eq ($rounds.Count - 1)` 的回退、必须看 `$awakeAge`、必须有可证伪的那一半（`$ageSec -gt $awakeAge` ⇒ 起点必然在醒来之前）、跨睡眠宽限必须先要求 `$ageKnown`（时间戳解析成功，日志格式坏掉不许吃宽限）、120 秒闸与「卡住了」的 FAIL 文案都不许删；②沙箱六形态（把整段抽出来跑，`$InstallDir` 与 `$awakeAge` 由沙箱注入、`start-all.log` 现造）—— 刚醒 40 秒 + 起点 10 小时前 → 只 info 且留痕；醒着 99999 秒 + 同样陈旧 → 照旧红；最新一轮在跑而上一条带 `STILL DOWN` → 只 info、不许拿上一条下结论、也不许说「走到 done」；正常一轮 → Ok；时间戳解析不出来 → 照旧红；最新一轮自己带 `STILL DOWN` → 不许被「还在跑」吞掉（2026-12-13） |
 | RES-034 | **延迟红线认得「机器刚醒」（冷 I/O 不算代理抖动）**：`RUN-004` / `RUN-007` 原来一律「>200ms 就红」，而长睡醒来后代理进程的页面要重新从休眠文件换回内存，头十几分钟每个 `/state.js` 都可能是 150ms~12s（真机：`12-13 11:32:21` 唤醒、`11:32:32` 那次 6922ms、`11:32:56` 9484ms，之后逐轮衰减；慢的那几次 `cache=0` 列表里 `web` / `bal` 有的有有的没有 ⇒ 与余额探测、3080 探测无关）。判据：①静态 —— `lib\DshTest.ps1` 必须有 `$script:DshLatencyGraceSec = 900` 与 `Get-DshLatencyVerdict`，两个用例都必须调它、都仍传 `-limit 200`（红线本身不许动）、FAIL 路径必须走 `$lv.Status`、不许再有一行「>200ms 直接 throw」；②活体七形态（纯函数，唤醒信息直接注入）—— 150ms / 正好 200ms → ok；刚醒 40 秒、刚醒 899 秒 → warn；醒满 900 秒、醒着 5000 秒、拿不到唤醒信息（`$null`）→ fail；warn 的 detail 必须写清「刚醒 N 秒」（2026-12-13） |
+| RES-035 | **自检（`verify.ps1`）的「代理心跳与端口」段认睡眠唤醒**：这是全脚本最后一对「绝对年龄 / 绝对可达」判据 —— 心跳拿 `$hbAge -le 45` 一刀切、端口拿 `Test-Tcp 600` 一刀切判「代理没监听」，而睡眠会把心跳冻结在睡前那一刻、把端口探测挤进冷启动里。真机证据（本轮自动化就是在唤醒后 13 秒起跑的）：`12-14 21:07:23` 唤醒，`agent-watch.log` `21:07:36` 记 `agent unhealthy #1 pid=13240 alive=True hb=True port=False` —— 进程在、心跳新鲜，400ms 的探测就是打不住；`dsh-agent.log` 同一时刻第一次 `/state.js` 6516ms，到 `21:08:13` 才回到 46ms。旧写法落在这个窗口里必报「127.0.0.1:17433 连不上（代理没监听）」→ 退出码 1，而代理完全正常。判据：①静态 —— 段里必须看 `$awakeAge`、必须有可证伪的那一半（`$hbAge -gt $awakeAge` ⇒ 心跳必然写在醒来之前）、宽限必须有 120 秒边界、端口宽限必须同时要求「进程在」（`$agentAlive`）、两条真 FAIL 路径（`心跳过期` / `连不上（代理没监听）`）都不许删；②沙箱七形态（整段抽出来跑，`$awakeAge` / `$agentAlive` / `Test-Tcp` 由沙箱注入、心跳文件现造）—— 心跳 5 秒 + 端口通 → Ok（两条文案都对）；刚醒 40 秒 + 心跳 30000 秒前 → 只 info 且说清「停在睡之前」；醒着 99999 秒 + 心跳 300 秒 → 照旧红；刚醒 40 秒 + 端口不通 + 进程在 + 心跳新鲜 → 只 info（真机形状）；进程已死 / 醒过 5000 秒 / 拿不到唤醒事件（`$awakeAge=-1`）→ 三种照旧红（2026-12-14） |
 
 ### 60-data · 数据完整性（9 条）
 | 编号 | 查什么 |
@@ -218,7 +219,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1 -Intrusive
 | DAT-008 | **待办生成物整份替换**：`SyncTodoFile` 不许「先 `FileDelete(TODO_JS)` 再 `FileAppend`」（删成功后有「文件不存在」空窗，壁纸 10 秒热加载会读到空面板；删失败则追加在旧内容后面，每次同步再叠一份 `__TODO_TS`，只增不减且 `node --check` 照样过）；必须走 `WriteFileAtomic`（tmp + `FileMove`，`UTF-8-RAW` 与代理侧一致）。活体看真实 `todo-data.js` 是否只有 1 份定义（2026-11-10 修） |
 | DAT-009 | **图标重建失败时不毁旧图标**：在临时副本上把 `Add-Type` 换成必抛异常，验证「非 0 退出 + 旧图标原样保留 + `icons.new-*` 暂存目录清理干净 + stderr 有 `add-type` 提示」。判据用 `ProcessStartInfo` 起子进程（本机 PS 5.1 的 `Start-Process -RedirectStandard*` 有 bug，会以「测试手法坏了」的形状假红，2026-11-15 修） |
 
-合计 120 条。
+合计 121 条。
 
 ---
 

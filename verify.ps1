@@ -92,7 +92,9 @@ $lively = Get-Process -Name 'Lively' -ErrorAction SilentlyContinue
 if ($lively) { Ok ("Lively 运行中 (pid " + ($lively.Id -join ',') + ")") } else { Info "Lively 未运行（壁纸不会显示）" }
 
 $agentPid = Read-Pid (Join-Path $InstallDir 'dsh-agent.pid')
-if ($agentPid -gt 0 -and (Get-Process -Id $agentPid -ErrorAction SilentlyContinue)) {
+# 代理在不在，后面「端口连不上」那段也要用（唤醒宽限只对活着的进程开）
+$agentAlive = ($agentPid -gt 0 -and [bool](Get-Process -Id $agentPid -ErrorAction SilentlyContinue))
+if ($agentAlive) {
     Ok "桌面代理运行中 (dsh-agent.pid=$agentPid)"
 } else {
     Bad "桌面代理未运行（dsh-agent.pid=$agentPid，127.0.0.1:$AgentPort 不会有响应）"
@@ -279,15 +281,35 @@ foreach ($smp in @(
 }
 
 Write-Host "== 代理心跳与端口"
+# 这两项是全脚本最后一对「绝对年龄 / 绝对可达」判据，而睡眠会把心跳冻结在睡前那一刻、
+# 把端口探测挤进冷启动里。真机证据（2026-12-14 从 12-13 23:20:32 的长睡醒来）：
+#   21:07:23 唤醒 → 21:07:36（+13 秒）agent-watch 记
+#   `agent unhealthy #1 pid=13240 alive=True hb=True port=False` —— 进程在、心跳新鲜，
+#   400ms 的 TCP 探测就是打不住；同一时刻 dsh-agent.log 的第一次 /state.js 要 6516ms，
+#   到 21:08:13 才回到 46ms。夜间自动化正好在唤醒后十几秒跑自检，旧写法必报「端口连不上」。
+# 宽限带可证伪的那一半：心跳比「距上次唤醒」还老 ⇒ 必然写在睡之前；只认「刚醒」会把
+# 「真丢了心跳 / 真没监听」一起遮掉。进程已死、拿不到唤醒事件、醒够 120 秒照旧判 FAIL。
+$hbFresh = $false
+$hbSlept = $false
 $hb = Join-Path $InstallDir 'dsh-agent.hb'
 if (Test-Path $hb) {
-    $age = ((Get-Date) - (Get-Item $hb).LastWriteTime).TotalSeconds
-    if ($age -le 45) { Ok ("心跳新鲜（{0:N0} 秒前）" -f $age) }
-    else { Bad ("心跳过期（{0:N0} 秒）——代理可能假死，等 agent-watch 自愈" -f $age) }
+    $hbAge = ((Get-Date) - (Get-Item $hb).LastWriteTime).TotalSeconds
+    $hbFresh = ($hbAge -le 45)
+    $hbSlept = ($awakeAge -ge 0 -and $hbAge -gt $awakeAge)
+    if ($hbFresh) { Ok ("心跳新鲜（{0:N0} 秒前）" -f $hbAge) }
+    elseif ($hbSlept -and $awakeAge -le 120) { Info ("心跳停在睡之前（{0:N0} 秒没更新，而机器才醒 {1:N0} 秒）—— 唤醒后还没轮到代理，等 agent-watch" -f $hbAge, $awakeAge) }
+    else { Bad ("心跳过期（{0:N0} 秒）——代理可能假死，等 agent-watch 自愈" -f $hbAge) }
 } else {
     Info "dsh-agent.hb 不存在（代理从没起来过）"
 }
-if (Test-Tcp $AgentPort 600) { Ok "127.0.0.1:$AgentPort 可连接" } else { Bad "127.0.0.1:$AgentPort 连不上（代理没监听）" }
+$tcpOk = Test-Tcp $AgentPort 600
+if ($tcpOk) {
+    Ok "127.0.0.1:$AgentPort 可连接"
+} elseif ($awakeAge -ge 0 -and $awakeAge -le 120 -and $agentAlive -and ($hbFresh -or $hbSlept)) {
+    Info ("127.0.0.1:" + $AgentPort + " 连不上，但机器才醒 " + $awakeAge + " 秒、代理进程在、心跳也在 —— 唤醒后头几十秒冷启动打不住 600ms 探测（真机 +13 秒时 agent-watch 同样记 port=False），稍等再验")
+} else {
+    Bad "127.0.0.1:$AgentPort 连不上（代理没监听）"
+}
 
 Write-Host "== 游戏守卫（库外进程 SessionGuard）"
 # 守卫装在 %LOCALAPPDATA%\SessionGuard\，**不在本仓库**。它只做一件事：`[games]` 名单里有游戏
