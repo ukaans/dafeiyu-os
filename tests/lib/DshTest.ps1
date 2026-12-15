@@ -106,8 +106,12 @@ function Get-DshAwake {
 # 所以红线本身不动（200ms 不动，超了就是超了），只在**机器醒着还不到 900 秒**时把结论降成
 # warn，并把「清醒多久」写进 detail：人一眼看得出这条是被唤醒污染的，不用回去翻代码。
 # 可证伪的那一半：醒满 900 秒还超线 ⇒ 照旧 fail。
+# 2026-12-15：200ms 红线收成单一常量 —— 原来 RUN-004 的分流条件 / 传参、RUN-007 的传参、
+# 本函数的默认值各写了一份 200，改阈值要改四处，漏一处就变成两套口径。
+$script:DshLatencyLimitMs = 200
 $script:DshLatencyGraceSec = 900
-function Get-DshLatencyVerdict([int]$ms, [int]$limit = 200, $awake = 'auto', [string]$what = '/state.js') {
+function Get-DshLatencyVerdict([int]$ms, [int]$limit = 0, $awake = 'auto', [string]$what = '/state.js') {
+    if ($limit -le 0) { $limit = $script:DshLatencyLimitMs }
     if ($ms -le $limit) { return @{ Status = 'ok'; Why = '' } }
     $aw = $null
     if ($awake -eq 'auto') { $aw = Get-DshAwake } else { $aw = $awake }

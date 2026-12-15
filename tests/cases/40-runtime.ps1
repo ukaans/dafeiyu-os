@@ -100,6 +100,7 @@ Test-Case RUN-003 '运行时' '代理心跳新鲜且空闲也刷新' high {
 
 Test-Case RUN-004 '运行时' '四个数据接口可达且不踩延迟红线' high {
     if (-not (Test-DshApiUp)) { throw ('代理无响应（' + (Get-DshApiBase) + '）') }
+    $latLimit = $script:DshLatencyLimitMs
     $bad = @()
     $slow = @()
     $soft = @()
@@ -109,15 +110,15 @@ Test-Case RUN-004 '运行时' '四个数据接口可达且不踩延迟红线' hi
         $r = Invoke-DshHttp -Path $ep -TimeoutMs 3000
         if (-not $r.Ok) { $bad += ($ep + ' 失败：' + $r.Error); continue }
         if ($r.Status -ne 200) { $bad += ($ep + ' 状态码 ' + $r.Status); continue }
-        if ($r.Ms -gt 200) {
-            $lv = Get-DshLatencyVerdict -ms $r.Ms -limit 200 -what $ep
+        if ($r.Ms -gt $latLimit) {
+            $lv = Get-DshLatencyVerdict -ms $r.Ms -limit $latLimit -what $ep
             if ($lv.Status -eq 'fail') { $slow += $lv.Why } else { $soft += $lv.Why }
         }
         $rows += ($ep + ' ' + $r.Ms + 'ms')
     }
     if ($bad.Count -gt 0) { throw ($bad -join '；') }
     if ($slow.Count -gt 0) {
-        throw ('这些接口超过 200ms（单线程代理会连坐其它接口）：' + ($slow -join '、'))
+        throw ('这些接口超过 ' + $latLimit + 'ms（单线程代理会连坐其它接口）：' + ($slow -join '、'))
     }
     if ($soft.Count -gt 0) {
         return @{ Status = 'warn'; Detail = (($rows -join '，') + '；' + ($soft -join '、')) }
@@ -174,7 +175,7 @@ Test-Case RUN-007 '运行时' 'state.js 响应稳定（无抖动）' medium {
     $max = ($t | Measure-Object -Maximum).Maximum
     $avg = [int](($t | Measure-Object -Average).Average)
     # 缓存命中时应该稳定在个位数毫秒；某个采样突然跳到上百说明缓存没命中或有同步慢调用
-    $lv = Get-DshLatencyVerdict -ms $max -limit 200
+    $lv = Get-DshLatencyVerdict -ms $max -limit $script:DshLatencyLimitMs
     if ($lv.Status -eq 'fail') { throw ('最慢 ' + $max + 'ms（明细 ' + ($t -join ',') + '）') }
     if ($lv.Status -eq 'warn') { return @{ Status = 'warn'; Detail = ('最慢 ' + $max + 'ms（明细 ' + ($t -join ',') + '）；' + $lv.Why) } }
     if ($min -gt 0 -and ($max / [Math]::Max($min, 1)) -gt 8 -and $max -gt 60) {

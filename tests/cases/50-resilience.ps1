@@ -2319,6 +2319,9 @@ Test-Case RES-034 '健壮' '延迟红线认得「机器刚醒」：冷 I/O 不�
     # ---- 静态：宽限的边界与接线 ----
     if ($libRaw -notmatch '\$script:DshLatencyGraceSec\s*=\s*900') { throw '延迟宽限没有 900 秒常量（写死在别处就没人能核）' }
     if ($libRaw -notmatch '\$script:DshLatencyGraceSec\s+-gt\s+0') { throw '宽限常量没被函数读到（改成 0 也挡不住，等于常开）' }
+    if ($libRaw -notmatch '\$script:DshLatencyLimitMs\s*=\s*200(?![0-9])') { throw '延迟红线没有单一常量 200（2026-12-15 起：改阈值只该改这一处）' }
+    if ($libRaw -match '\[int\]\$limit\s*=\s*200') { throw 'Get-DshLatencyVerdict 的默认值还写死 200（改常量漏这里等于白改）' }
+    if ($libRaw.IndexOf('$limit = $script:DshLatencyLimitMs') -lt 0) { throw 'Get-DshLatencyVerdict 没读共享的 200ms 常量（默认值还是自己写死的）' }
     if ($libRaw.IndexOf('function Get-DshLatencyVerdict') -lt 0) { throw '没有 Get-DshLatencyVerdict（判据散落在各个用例里，改一处漏两处）' }
     foreach ($id in @('RUN-004', 'RUN-007')) {
         $s = $runRaw.IndexOf('Test-Case ' + $id + ' ')
@@ -2327,7 +2330,8 @@ Test-Case RES-034 '健壮' '延迟红线认得「机器刚醒」：冷 I/O 不�
         if ($e -le $s) { $e = $runRaw.Length }
         $blk = $runRaw.Substring($s, $e - $s)
         if ($blk.IndexOf('Get-DshLatencyVerdict') -lt 0) { throw ($id + ' 没用统一判据（还在一刀切 >200ms 就红）') }
-        if ($blk -notmatch '-limit\s+200') { throw ($id + ' 把 200ms 红线改掉了（红线本身不许动）') }
+        if ($blk -notmatch '-limit\s+\$(script:DshLatencyLimitMs|latLimit)') { throw ($id + ' 没用共享的延迟红线常量（-limit 又写死成字面量，改阈值会漏）') }
+        if ($blk -match '-gt\s+200\b') { throw ($id + ' 又把 200 写成字面量比较了（应读 $script:DshLatencyLimitMs）') }
         if ($blk -notmatch '\$lv\.Status\s+-eq\s+''fail''') { throw ($id + ' 的 FAIL 路径没走判据（自己另比一次 >200ms 就等于宽限白加）') }
         $badThrow = @(($blk -split "`r?`n") | Where-Object { $_ -match 'throw' -and $_ -match '-gt\s*200' })
         if ($badThrow.Count -gt 0) { throw ($id + ' 还有一行是「>200ms 就直接 throw」（判据接线被绕过去了）：' + $badThrow[0].Trim()) }
@@ -2352,8 +2356,13 @@ Test-Case RES-034 '健壮' '延迟红线认得「机器刚醒」：冷 I/O 不�
     }
     $w = Get-DshLatencyVerdict -ms 500 -limit 200 -awake @{ Seconds = 120 }
     if ($w.Why -notmatch '刚醒 120 秒') { throw ('warn 里没说清「刚醒多久」—— 人还是分不出冷 I/O 与真抖动：' + $w.Why) }
+    # 2026-12-15：默认红线也必须还是 200ms（不传 -limit 时读单一常量）
+    $d1 = Get-DshLatencyVerdict -ms 200 -awake @{ Seconds = 5000 }
+    if ($d1.Status -ne 'ok') { throw ('默认红线不是 200ms（200ms 应判 ok）：' + $d1.Status + ' ' + $d1.Why) }
+    $d2 = Get-DshLatencyVerdict -ms 201 -awake @{ Seconds = 5000 }
+    if ($d2.Status -ne 'fail') { throw ('默认红线不是 200ms（201ms 应判 fail）：' + $d2.Status + ' ' + $d2.Why) }
 
-    '超线 + 醒着 <900 秒 ⇒ warn 且写明「刚醒 N 秒」；200ms 不动、醒满 900 秒 / 拿不到唤醒信息照旧 fail；RUN-004 与 RUN-007 都接了这条判据（静态 + 七形态活体）'
+    '超线 + 醒着 <900 秒 ⇒ warn 且写明「刚醒 N 秒」；200ms 单一常量、醒满 900 秒 / 拿不到唤醒信息照旧 fail；RUN-004 与 RUN-007 都接了这条判据（静态 + 七形态活体 + 默认红线双侧）'
 } -Hint '症状：昨晚跑夜间自检报「state.js 最慢 218ms（明细 218,190,13,13,12）」，而 dsh-agent.log 里同一时段的慢请求全在唤醒后十几分钟内、cache=0 列表里没有共同的那一项 —— 是机器刚从休眠回来，不是代理多了同步慢调用'
 Test-Case RES-035 '健壮' '自检（verify.ps1）的「代理心跳与端口」段认睡眠唤醒：醒来十几秒内不许报「连不上」' medium {
     # 2026-12-14：这一族（判据把绝对年龄 / 绝对可达当成「现在」）最后一段没人管的就是
