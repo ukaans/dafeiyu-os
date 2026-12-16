@@ -2467,3 +2467,51 @@ function Info([string]$m) { [IO.File]::AppendAllText('__OUT__', 'INFO|' + $m + "
 
     '心跳停在睡之前只 info 并留痕；端口在「刚醒 120 秒内 + 进程在 + 心跳有证据」时放过；醒过 120 秒 / 进程已死 / 拿不到唤醒事件三种照旧红（静态 7 条 + 沙箱七形态）'
 } -Hint '症状：从睡眠唤醒后十几秒内跑 verify.ps1（夜间自动化正是这个时机），报「127.0.0.1:17433 连不上（代理没监听）」或「心跳过期（几万秒）」，而 agent-watch.log 同一时刻记的是 alive=True hb=True port=False —— 进程在、心跳新鲜，只是冷启动的头几十秒打不住 600ms 探测'
+
+Test-Case RES-036 '健壮' '测试自己的 HTTP 超时也认「刚醒」：唤醒窗口内抬高，醒够了照旧用原超时' medium {
+    # 2026-12-16：延迟红线（RES-034）已经认「刚醒」，但测试自己发请求用的超时还是热态值 ——
+    # Test-DshApiUp 1200ms、RUN-004 3000ms、RUN-013 5000ms。真机数据：12-14 唤醒后第一次 /state.js
+    # 6516ms（超过 3000ms 超时），12-16 唤醒后 20:54:33 /scroll.js 2515ms、20:54:38~50 各个
+    # /state.js 890~1156ms。全量跑时前面静态用例会把代理暖起来所以少见，但 `-Case RUN-004` 单独跑
+    # 在刚醒时会直接报「请求失败：操作已超时」—— 与 RES-034/035 同一族：判据拿热态假设套唤醒窗口。
+    # 判据：①静态 —— 常量 DshHttpWakeTimeoutMs=15000、函数 Get-DshHttpTimeoutMs 必须读共享的
+    #   DshLatencyGraceSec；Invoke-DshHttp 必须把 Timeout / ReadWriteTimeout 都接到有效超时上，
+    #   不许还剩直用 $TimeoutMs 的两行；②纯函数七形态 —— 刚醒时小超时抬到 15000、更大的请求不被
+    #   压低；醒满 900 秒 / 拿不到唤醒信息 / 醒 5000 秒一律原样返回。
+    $root = Get-DshRoot
+    $libRaw = Read-Raw (Join-Path $root 'tests\lib\DshTest.ps1')
+    if ($libRaw -notmatch '\$script:DshHttpWakeTimeoutMs\s*=\s*15000(?![0-9])') { throw '唤醒窗口的 HTTP 超时抬手常量不是 15000' }
+    if ($libRaw.IndexOf('function Get-DshHttpTimeoutMs') -lt 0) { throw '没有 Get-DshHttpTimeoutMs（超时抬手逻辑散在各调用点就没法验）' }
+    $fs = $libRaw.IndexOf('function Get-DshHttpTimeoutMs')
+    $fe = $libRaw.IndexOf('function ', $fs + 30)
+    if ($fe -le $fs) { $fe = $libRaw.Length }
+    $fblk = $libRaw.Substring($fs, $fe - $fs)
+    if ($fblk.IndexOf('$script:DshLatencyGraceSec') -lt 0) { throw 'HTTP 超时抬手没读共享的 DshLatencyGraceSec（与延迟宽限脱钩会变成两套窗口）' }
+    if ($fblk -notmatch '\$awake\.Seconds\s+-lt\s+\$script:DshLatencyGraceSec') { throw 'HTTP 超时抬手少了「清醒秒数 < 宽限」这一半（会常开）' }
+    if ($fblk -notmatch '\$requested\s+-lt\s+\$script:DshHttpWakeTimeoutMs') { throw 'HTTP 超时抬手会把更大的调用方超时压低（只能抬，不能降）' }
+    $is = $libRaw.IndexOf('function Invoke-DshHttp')
+    if ($is -lt 0) { throw 'Invoke-DshHttp 不见了' }
+    $ie = $libRaw.IndexOf('# ---------------------------------------------------------------- 用例注册', $is)
+    if ($ie -le $is) { $ie = $libRaw.Length }
+    $iblk = $libRaw.Substring($is, $ie - $is)
+    if ($iblk.IndexOf('Get-DshHttpTimeoutMs') -lt 0) { throw 'Invoke-DshHttp 没调用 Get-DshHttpTimeoutMs（算出来的有效超时没人用）' }
+    if ($iblk -notmatch '\$req\.Timeout\s*=\s*\$effTimeout') { throw 'Invoke-DshHttp 的 Timeout 没接到有效超时上' }
+    if ($iblk -notmatch '\$req\.ReadWriteTimeout\s*=\s*\$effTimeout') { throw 'Invoke-DshHttp 的 ReadWriteTimeout 没接到有效超时上' }
+    if ($iblk -match '\$req\.(Timeout|ReadWriteTimeout)\s*=\s*\$TimeoutMs\b') { throw 'Invoke-DshHttp 里还有一处直接用 $TimeoutMs（改漏了）' }
+
+    $forms = @(
+        @{ tag = '刚醒 40s / Test-DshApiUp 1200'; req = 1200;  awake = @{ Seconds = 40 };   want = 15000 },
+        @{ tag = '刚醒 40s / RUN-004 3000';       req = 3000;  awake = @{ Seconds = 40 };   want = 15000 },
+        @{ tag = '刚醒 899s / RUN-013 5000';      req = 5000;  awake = @{ Seconds = 899 };  want = 15000 },
+        @{ tag = '刚醒 40s / 请求 20000 不压低';   req = 20000; awake = @{ Seconds = 40 };   want = 20000 },
+        @{ tag = '醒满 900s 原样 3000';           req = 3000;  awake = @{ Seconds = 900 };  want = 3000 },
+        @{ tag = '醒着 5000s 原样 1200';          req = 1200;  awake = @{ Seconds = 5000 }; want = 1200 },
+        @{ tag = '拿不到唤醒 原样 3000';           req = 3000;  awake = $null;              want = 3000 }
+    )
+    foreach ($f in $forms) {
+        $got = Get-DshHttpTimeoutMs -requested $f.req -awake $f.awake
+        if ($got -ne $f.want) { throw ('「' + $f.tag + '」得到 ' + $got + '（应为 ' + $f.want + '）') }
+    }
+
+    '刚醒窗口内 1200/3000/5000 → 15000，请求更大时不被压低；醒满 900 秒 / 无唤醒信息照旧原超时；Invoke-DshHttp 两个超时都已接线（静态 8 条 + 七形态）'
+} -Hint '症状：刚唤醒就单跑 RUN-004（或全量开头的活体组）报「请求失败：操作已超时 / 无法连接到远程服务器」，而 dsh-agent.log 同一时刻是第一次请求在换回内存（真机 6516ms）—— 与延迟红线是同一族的冷 I/O，不是代理没监听'

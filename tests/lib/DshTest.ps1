@@ -121,6 +121,23 @@ function Get-DshLatencyVerdict([int]$ms, [int]$limit = 0, $awake = 'auto', [stri
     }
     return @{ Status = 'fail'; Why = $why }
 }
+# ---------------------------------------------------------------- 测试自己的 HTTP 超时也认「刚醒」
+
+# 为什么（2026-12-16）：测试里的 HTTP 超时是按热态定的（Test-DshApiUp 1200ms、RUN-004 3000ms、
+# RUN-013 的 /log.js 5000ms），而长睡醒来后代理第一次请求要先把页面从休眠文件换回内存 —— 真机实测：
+#   12-14 21:07:23 唤醒 → 第一次 /state.js 6516ms（超过 3000ms 超时，Invoke-DshHttp 直接判失败）
+#   12-16 20:54:20 唤醒 → 20:54:33 /scroll.js 2515ms、20:54:38~50 /state.js 890~1156ms
+# 全量跑时前面几组静态用例能顺手把代理暖起来，平时撞不到；但 `-Case RUN-004` 单独跑在刚醒时
+# 就会假红。在延迟宽限的同一个窗口（DshLatencyGraceSec = 900 秒）里，把有效超时抬到至少
+# 15000ms；醒满 900 秒或拿不到唤醒信息时，一字不改地用调用方给的超时（宽限不常开）。
+$script:DshHttpWakeTimeoutMs = 15000
+function Get-DshHttpTimeoutMs([int]$requested = 3000, $awake = 'auto') {
+    if ($awake -eq 'auto') { $awake = Get-DshAwake }
+    if ($awake -and $script:DshLatencyGraceSec -gt 0 -and $awake.Seconds -lt $script:DshLatencyGraceSec) {
+        if ($requested -lt $script:DshHttpWakeTimeoutMs) { return $script:DshHttpWakeTimeoutMs }
+    }
+    return $requested
+}
 function Read-FirstBytes([string]$path, [int]$n = 4) {
     $fs = [System.IO.File]::Open($path, 'Open', 'Read', 'ReadWrite')
     try {
@@ -173,6 +190,9 @@ function Invoke-DshHttp {
         [int]$TimeoutMs = 3000
     )
     $url = $script:DshHttpBase + $Path
+    # 刚醒时把有效超时抬到 DshHttpWakeTimeoutMs（见上面 Get-DshHttpTimeoutMs）；
+    # 醒够了这就是调用方传进来的 $TimeoutMs，行为与改前一致。
+    $effTimeout = Get-DshHttpTimeoutMs -requested $TimeoutMs
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $out = @{
         Ok = $false; Status = 0; Ms = 0; Bytes = 0
@@ -181,8 +201,8 @@ function Invoke-DshHttp {
     try {
         $req = [System.Net.HttpWebRequest]::Create($url)
         $req.Method = $Method
-        $req.Timeout = $TimeoutMs
-        $req.ReadWriteTimeout = $TimeoutMs
+        $req.Timeout = $effTimeout
+        $req.ReadWriteTimeout = $effTimeout
         $req.Proxy = $null                     # 关键：绕开环境里的代理变量
         $req.KeepAlive = $false
         $req.UserAgent = 'DshTest/1.0'
