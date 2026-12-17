@@ -153,7 +153,7 @@ Test-Case SEC-008 '安全' '待办文本不能注入多行' medium {
     $code = [System.IO.File]::ReadAllText($srcAgent, [System.Text.Encoding]::UTF8)
     $mtxOld = "'Global\DesktopPage_dshagent'"
     if (-not $code.Contains($mtxOld)) { throw '找不到单实例互斥体名，隔离不了（代理结构变了？）' }
-    $code = $code.Replace($mtxOld, "'Local\DesktopPage_dshagent_SEC008'")
+    $code = $code.Replace($mtxOld, ("'Local\DesktopPage_dshagent_SEC008_" + $PID + "'"))
     $dst = Join-Path $tmp 'agent-selftest.ps1'
     [System.IO.File]::WriteAllText($dst, $code, (New-Object System.Text.UTF8Encoding($true)))
 
