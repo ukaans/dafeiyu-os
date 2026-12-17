@@ -865,7 +865,7 @@ Test-Case CON-024 '契约' '架构图自检：结构完整、整体图路由一�
         $nRoutes + ' 处路由引用）')
 } -Hint '重画架构图后跑这条；红了先改图，不要改代码去迁就图（目录可用 DSH_PKG 覆盖）'
 
-Test-Case CON-025 '契约' '用例条数与文档三处对齐（新增用例忘改文档会被当场抓住）' low {
+Test-Case CON-025 '契约' '用例条数与文档对齐（含根目录入口文档）' low {
     # 2026-12-03：`docs\项目地图.md` 的 §0 阅读路径与 §4.1 模块表都还写着「101 条用例」，
     # 而实际已经 106 条 —— 一个多月里每轮都在 `tests\README.md` 和日志里改数字，
     # 偏偏漏了这份「全局索引」。数字漂了没人看得出来：它不影响退出码，也没有任何判据盯着，
@@ -874,6 +874,7 @@ Test-Case CON-025 '契约' '用例条数与文档三处对齐（新增用例忘�
     #       ②README 的「合计 N 条」；③项目地图 §0 与 §4.1 两处「N 条用例」；
     #       ④每个编号在 README 的用例清单里都有一行（新增用例忘了写文档，这条会红）。
     #       §9 变更记录里那句「53 条用例」是当时的实况，不参与比对。
+#       ⑤根目录 README.md 与 改造指南.md 里的「N 条用例」（2026-12-17 补：两份一直写 54）。
     $root = Get-DshRoot
     $ids = New-Object System.Collections.ArrayList
     foreach ($f in (Get-ChildItem (Join-Path $root 'tests\cases') -Filter '*.ps1' -ErrorAction Stop)) {
@@ -912,10 +913,23 @@ Test-Case CON-025 '契约' '用例条数与文档三处对齐（新增用例忘�
     }
     if ($secBad.Count -gt 0) { throw ('README 分节小计与用例文件对不上：' + ($secBad -join '；')) }
 
+    # 第四处（2026-12-17 补）：仓库根目录两份入口文档也手写着用例数 —— README.md 的目录树写
+    # 「漏洞与风险测试模块（54 条用例…」、改造指南.md §9.5 的自检命令注释写「# 54 条用例」，
+    # 而实际早已 122 条（CON-025 此前只盯 tests\README.md 与项目地图）。
+    foreach ($docRel in @('README.md', '改造指南.md')) {
+        $dt = Read-Raw (Join-Path $root $docRel)
+        $hits = [regex]::Matches($dt, '(\d+)\s*条用例')
+        if ($hits.Count -eq 0) { throw ($docRel + ' 里找不到「N 条用例」—— 入口文档的用例数被删了？') }
+        foreach ($h in $hits) {
+            $declN = [int]$h.Groups[1].Value
+            if ($declN -ne $actual) { throw ($docRel + ' 写「' + $declN + ' 条用例」，实际 ' + $actual + ' 条') }
+        }
+    }
+
     $noDoc = @($ids | Where-Object { $readme.IndexOf('| ' + $_ + ' |') -lt 0 })
     if ($noDoc.Count -gt 0) { throw ('这些用例在 tests\README.md 的清单里没有一行：' + ($noDoc -join '、')) }
 
-    ('实际 ' + $actual + ' 条 = README 合计 = README 六个分节小计 = 项目地图 §0/§4.1；' + $actual + ' 个编号在 README 清单里都有行')
+    ('实际 ' + $actual + ' 条 = README 合计 = README 六个分节小计 = 项目地图 §0/§4.1 = 根目录 README/改造指南；' + $actual + ' 个编号在 README 清单里都有行')
 } -Hint '症状：项目地图说「101 条用例」而实际 106 条 —— 数字漂了不影响退出码，但按文档点进去跑的人会对不上'
 Test-Case CON-026 '契约' '数据文件表的写者列与代码对得上（脚本改名 / 换写者会被立刻抓住）' low {
     # §5 那张表是排障起点：「这个文件是谁写的、谁在读」。但写者列是手写软事实 ——
