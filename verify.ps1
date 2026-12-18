@@ -373,17 +373,34 @@ if (-not (Test-Path -LiteralPath $guardExe)) {
 }
 
 Write-Host "== HTTP 接口"
+# 这一段是全脚本最后一处「拿热态假设套唤醒窗口」的固定超时（与 §8-54 / §8-55 / §8-56 同族）：
+# 睡眠醒来后第一次访问代理要先把页面从休眠文件换回内存 —— 真机 dsh-agent.log 实测：
+#   12-13 11:32:32（唤醒 +11s） /state.js 6922ms、11:32:56 9484ms
+#   12-14 21:07:44（唤醒 +21s） /state.js 6516ms
+#   12-15 21:46:50 /state.js 10781ms、21:48:42 41781ms
+# 旧写法逐条 -TimeoutSec 6 且失败一律 Bad → 落在这些窗口里报「GET /state.js 失败：操作已超时」
+# → 退出码 ≥1，而代理完全正常。唤醒窗口（清醒 ≤900 秒）内把单条超时放宽到 15 秒；真超时只在
+# 「刚醒 ≤900 秒 + 代理进程在（$agentAlive）+ 心跳有证据（$hbFresh / $hbSlept）」时降为 info，
+# 醒够久 / 进程已死 / 拿不到唤醒事件照旧判失败（宽限必须带可证伪的那一半）。
+$httpTimeoutSec = 6
+if ($awakeAge -ge 0 -and $awakeAge -le 900) { $httpTimeoutSec = 15 }
 $state = ''
 foreach ($ep in @('/state.js','/log.js','/media.js','/scroll.js','/dock.js','/todo.gif','/rect.gif')) {
     try {
-        $r = Invoke-WebRequest -Uri ('http://127.0.0.1:' + $AgentPort + $ep) -TimeoutSec 6 -UseBasicParsing
+        $r = Invoke-WebRequest -Uri ('http://127.0.0.1:' + $AgentPort + $ep) -TimeoutSec $httpTimeoutSec -UseBasicParsing
         if ($r.StatusCode -ne 200) { Bad "GET $ep 状态码 $($r.StatusCode)" ; continue }
         $body = ''
         if ($r.Content -is [string]) { $body = $r.Content }
         if ($body) { Ok ("GET $ep -> " + $body.Substring(0, [Math]::Min(60, $body.Length)).Replace("`r", ' ').Replace("`n", ' ')) }
         else { Ok "GET $ep -> 200（二进制/空响应）" }
         if ($ep -eq '/state.js') { $state = $body }
-    } catch { Bad ("GET $ep 失败：" + $_.Exception.Message) }
+    } catch {
+        if ($awakeAge -ge 0 -and $awakeAge -le 900 -and $agentAlive -and ($hbFresh -or $hbSlept)) {
+            Info ("GET $ep 在唤醒窗口内超时（机器才醒 " + $awakeAge + " 秒，代理进程在、心跳也有证据）—— 冷 I/O 未预热，这一次不判失败：" + $_.Exception.Message)
+        } else {
+            Bad ("GET $ep 失败：" + $_.Exception.Message)
+        }
+    }
 }
 if ($state) {
     if ($state -match 'web:true')   { Ok "DSH web 在线" } else { Info "DSH web 不在线（state.web=false）" }

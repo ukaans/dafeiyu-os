@@ -2547,3 +2547,92 @@ Test-Case RES-037 '健壮' '沙箱互斥体名按测试进程隔离（两个 Run
     if ($bad.Count -gt 0) { throw ($bad -join '；') }
     '6 个沙箱互斥体改名点全部带进程唯一后缀（$PID 或 guid 的 $tag）；并发跑两份测试不再互撞'
 } -Hint '症状：每日巡检与本轮全量重叠时 RES-025 报「沙箱 wxmon 没有启动留痕（进程根本没跑起来）」—— 不是产品 bug，是两个 Run-Tests 撞了固定沙箱互斥体名'
+Test-Case RES-038 '健壮' '自检（verify.ps1）的「HTTP 接口」段认睡眠唤醒：冷 I/O 窗口内不许逐条报「GET /state.js 失败」' medium {
+    # 2026-12-18：verify.ps1 的「HTTP 接口」段是全脚本最后一处固定超时 —— 7 条 GET 全用
+    # -TimeoutSec 6、失败一律 Bad，与 RES-034/035/036 同一族：判据拿热态假设套唤醒窗口。
+    # 真机 dsh-agent.log：12-13 11:32:32（唤醒后 11 秒）/state.js 6922ms、11:32:56 9484ms；
+    # 12-14 21:07:44（+21 秒）6516ms；12-15 21:46:50 10781ms、21:48:42 41781ms。
+    # 旧写法落在这个窗口里会逐条报「GET /state.js 失败：操作已超时」→ 退出码 ≥1，而代理完全正常。
+    # 判据：①静态 —— 段里必须看 $awakeAge；默认 6 秒、唤醒窗内放宽到 15 秒且有 900 秒边界；
+    #   Invoke-WebRequest 必须接有效超时、不许还剩写死的 -TimeoutSec 6；失败宽限必须同时要求
+    #   「代理进程在」与「心跳有证据」；真 FAIL 路径（Bad "GET $ep 失败：）不许删。
+    #   ②沙箱七形态（整段取出来跑，Invoke-WebRequest 由 sandbox 桩掉并记录用了多少秒超时）。
+    $root = Get-DshRoot
+    $vRaw = Read-Raw (Join-Path $root 'verify.ps1')
+    $vS = $vRaw.IndexOf('$httpTimeoutSec = 6')
+    $vE = $vRaw.IndexOf('Write-Host "== 壁纸回传"')
+    if ($vS -lt 0 -or $vE -le $vS) { throw 'verify.ps1 里找不到「HTTP 接口」段（锚点变了，用例得跟着调）' }
+    $blkRaw = $vRaw.Substring($vS, $vE - $vS)
+    $blk = (($blkRaw -split "`r?`n") | Where-Object { $_.TrimStart() -notlike '#*' }) -join "`n"
+
+    # ---- 静态：唤醒档的形状 ----
+    if ($blk.IndexOf('$awakeAge') -lt 0) { throw '「HTTP 接口」段没看「机器清醒多久」（跨睡眠后按固定 6 秒超时判必假红）' }
+    if ($blk -notmatch '\$httpTimeoutSec\s*=\s*6(?![0-9])') { throw '默认超时不是 6 秒（热态基线口径被改了）' }
+    if ($blk -notmatch '\$httpTimeoutSec\s*=\s*15(?![0-9])') { throw '唤醒窗口内没把超时放宽到 15 秒' }
+    if ($blk -notmatch '\$awakeAge\s+-le\s+900') { throw '超时放宽没有 900 秒边界（常开 = 真假死也不超时）' }
+    if ($blk -notmatch '-TimeoutSec\s+\$httpTimeoutSec\b') { throw 'Invoke-WebRequest 没接有效超时（算了不用）' }
+    if ($blk -match '-TimeoutSec\s+6\b') { throw '段里还留着写死的 -TimeoutSec 6（改漏了）' }
+    if ($blk.IndexOf('$agentAlive') -lt 0) { throw '失败宽限没要求「代理进程在」（进程死了也照放）' }
+    if ($blk -notmatch '\$hbFresh\s+-or\s+\$hbSlept') { throw '失败宽限没要求心跳有证据（无证据也放过 = 真假死被吞）' }
+    if ($blk.IndexOf('Bad ("GET $ep 失败：') -lt 0) { throw 'HTTP 失败的真 FAIL 路径没了（宽限常开 = 真故障没人管）' }
+
+    # ---- 活体：整段取到沙箱里跑 ----
+    $tmp = Join-Path $env:TEMP ('dsh_verifyhttp_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    [void](New-Item -ItemType Directory -Path $tmp -Force)
+    $out = Join-Path $tmp 'calls.txt'
+    try {
+        $head = @'
+$ErrorActionPreference = 'SilentlyContinue'
+$AgentPort = 17433
+$awakeAge = [int]$global:__awake
+$agentAlive = [bool]$global:__alive
+$hbFresh = [bool]$global:__hbf
+$hbSlept = [bool]$global:__hbs
+function Ok([string]$m)   { [IO.File]::AppendAllText('__OUT__', 'OK|' + $m + "`n") }
+function Bad([string]$m)  { [IO.File]::AppendAllText('__OUT__', 'BAD|' + $m + "`n") }
+function Info([string]$m) { [IO.File]::AppendAllText('__OUT__', 'INFO|' + $m + "`n") }
+function Invoke-WebRequest {
+    param([string]$Uri, [int]$TimeoutSec, [switch]$UseBasicParsing)
+    [IO.File]::AppendAllText('__OUT__', 'CALL|' + $TimeoutSec + '|' + $Uri + "`n")
+    if ($global:__fail -and $Uri.EndsWith($global:__fail)) { throw '操作已超时。' }
+    return [pscustomobject]@{ StatusCode = 200; Content = 'window.__X="ok";' }
+}
+'@ -replace '__OUT__', $out
+        $runner = [scriptblock]::Create($head + "`n" + $blkRaw)
+
+        $forms = @(
+            @{ tag = 'normal';  awake = 99999; alive = $true;  hbf = $true;  hbs = $false; fail = '';          wantBad = $false; wantTo = '6' },
+            @{ tag = 'woke';    awake = 40;    alive = $true;  hbf = $false; hbs = $true;  fail = '/state.js'; wantBad = $false; wantTo = '15' },
+            @{ tag = 'fresh';   awake = 899;   alive = $true;  hbf = $true;  hbs = $false; fail = '/log.js';   wantBad = $false; wantTo = '15' },
+            @{ tag = 'noevid';  awake = 40;    alive = $true;  hbf = $false; hbs = $false; fail = '/state.js'; wantBad = $true;  wantTo = '15' },
+            @{ tag = 'dead';    awake = 40;    alive = $false; hbf = $true;  hbs = $false; fail = '/state.js'; wantBad = $true;  wantTo = '15' },
+            @{ tag = 'expired'; awake = 5000;  alive = $true;  hbf = $true;  hbs = $true;  fail = '/state.js'; wantBad = $true;  wantTo = '6' },
+            @{ tag = 'noawake'; awake = -1;    alive = $true;  hbf = $true;  hbs = $true;  fail = '/state.js'; wantBad = $true;  wantTo = '6' }
+        )
+        foreach ($f in $forms) {
+            [IO.File]::WriteAllText($out, '')
+            $global:__awake = $f.awake
+            $global:__alive = $f.alive
+            $global:__hbf = $f.hbf
+            $global:__hbs = $f.hbs
+            $global:__fail = $f.fail
+            & $runner
+            $txt = ''
+            try { $txt = [IO.File]::ReadAllText($out) } catch { }
+            $bad = @([regex]::Matches($txt, '(?m)^BAD\|.*$'))
+            $calls = @([regex]::Matches($txt, '(?m)^CALL\|\d+\|'))
+            if ($calls.Count -ne 7) { throw ('「' + $f.tag + '」应该逐条试 7 个接口，实际 ' + $calls.Count + ' 次：' + $txt) }
+            if ($txt -notmatch ('(?m)^CALL\|' + $f.wantTo + '\|')) { throw ('「' + $f.tag + '」用的超时不是 ' + $f.wantTo + ' 秒：' + $txt) }
+            if ($f.wantBad) {
+                if ($bad.Count -eq 0) { throw ('「' + $f.tag + '」该判失败却被宽限吞了：' + $txt) }
+            } else {
+                if ($bad.Count -gt 0) { throw ('「' + $f.tag + '」不该报失败：' + $txt) }
+            }
+            if ($f.tag -eq 'woke' -and $txt -notmatch '唤醒窗口内超时') { throw ('真超时被放过但没说清原因：' + $txt) }
+        }
+    } finally {
+        try { [System.IO.Directory]::Delete($tmp, $true) } catch { }
+    }
+
+    '唤醒窗口内单条超时 6→15 秒；真超时只在「刚醒 ≤900 秒 + 进程在 + 心跳有证据」时降为 info；醒够久 / 进程已死 / 无心跳证据 / 拿不到唤醒事件照旧红（静态 9 条 + 沙箱七形态）'
+} -Hint '症状：从睡眠唤醒后十几秒内跑 verify.ps1，报「GET /state.js 失败：操作已超时」，而 dsh-agent.log 同一时刻记的是第一次请求 6516~12078ms —— 冷 I/O 未预热，不是代理没监听'

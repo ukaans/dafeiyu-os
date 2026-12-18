@@ -167,7 +167,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1 -Intrusive
 | RUN-017 | **兜底巡检自己在转吗**：整条自愈链只有一个定时驱动（计划任务 `DesktopPage Ensure` 每 2 分钟跑 `ensure-all.vbs`，抽屉/代理/看门狗/两个采样/滚轮桥/dock 宿主/守卫全靠它补），它既没有心跳、也只在「动手」时才写一行日志，而 `verify.ps1` 的任务段只看「存在且已启用」。判据分两半：①装机侧 —— `install.ps1` 建完任务后必须 `Set-ScheduledTask` 归一调度（`-AllowStartIfOnBatteries` / `-StartWhenAvailable`），否则 `schtasks /create` 的默认「只在交流电下启动」会让笔记本一拔电就整链静默停摆（本机 2026-12-08 实测 `DisallowStartIfOnBatteries=True` / `StartWhenAvailable=False`，对照 `DesktopPage Autostart` 三个值全反）；②运行侧 —— 本机任务的 `LastRunTime` 距今 ≤900s（这段若比机器清醒时长还长只记 info，睡眠不算停摆）、`LastTaskResult` ∈ {0, 267009}、`DisallowStartIfOnBatteries` 必须为假。命中只报 `warn`（挂 §8-48） |
 | RUN-018 | **登录启动链本身起得来吗**：`DesktopPage Autostart` 是整条链唯一的入口，它被禁用 / 触发器被关 / 动作指向的文件没了（仓库或安装目录搬过家）/ 调度退回「只在交流电下启动」，登录后屏幕上什么都不会变，而 `verify.ps1` 只报「已注册（Ready）」—— 与 `RUN-017` 同族，坏在入口而不是驱动者。判据：两个任务逐个查 `State` 不是 `Disabled`、动作参数里的 `.vbs` 落地文件必须存在（本机两处不对称：`Autostart` 带引号、`Ensure` 不带，正则要两种都认）、`DisallowStartIfOnBatteries` / `StopIfGoingOnBatteries` 为假、至少一个启用的触发器、`Autostart` 的 `LastTaskResult` ∈ {0, 267009, 267011}。命中只报 `warn`（挂 §8-48，2026-12-09） |
 
-### 50-resilience · 健壮性与容量（37 条）
+### 50-resilience · 健壮性与容量（38 条）
 | 编号 | 查什么 |
 |---|---|
 | RES-001 | `wheel.log` / `dsh-run.log` **有 256KB 轮转**（查写入方代码里的阈值 + `FileMove`/`Move-Item` 改名，不只看尺寸）+ 未超 1MB |
@@ -207,6 +207,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1 -Intrusive
 | RES-035 | **自检（`verify.ps1`）的「代理心跳与端口」段认睡眠唤醒**：这是全脚本最后一对「绝对年龄 / 绝对可达」判据 —— 心跳拿 `$hbAge -le 45` 一刀切、端口拿 `Test-Tcp 600` 一刀切判「代理没监听」，而睡眠会把心跳冻结在睡前那一刻、把端口探测挤进冷启动里。真机证据（本轮自动化就是在唤醒后 13 秒起跑的）：`12-14 21:07:23` 唤醒，`agent-watch.log` `21:07:36` 记 `agent unhealthy #1 pid=13240 alive=True hb=True port=False` —— 进程在、心跳新鲜，400ms 的探测就是打不住；`dsh-agent.log` 同一时刻第一次 `/state.js` 6516ms，到 `21:08:13` 才回到 46ms。旧写法落在这个窗口里必报「127.0.0.1:17433 连不上（代理没监听）」→ 退出码 1，而代理完全正常。判据：①静态 —— 段里必须看 `$awakeAge`、必须有可证伪的那一半（`$hbAge -gt $awakeAge` ⇒ 心跳必然写在醒来之前）、宽限必须有 120 秒边界、端口宽限必须同时要求「进程在」（`$agentAlive`）、两条真 FAIL 路径（`心跳过期` / `连不上（代理没监听）`）都不许删；②沙箱七形态（整段抽出来跑，`$awakeAge` / `$agentAlive` / `Test-Tcp` 由沙箱注入、心跳文件现造）—— 心跳 5 秒 + 端口通 → Ok（两条文案都对）；刚醒 40 秒 + 心跳 30000 秒前 → 只 info 且说清「停在睡之前」；醒着 99999 秒 + 心跳 300 秒 → 照旧红；刚醒 40 秒 + 端口不通 + 进程在 + 心跳新鲜 → 只 info（真机形状）；进程已死 / 醒过 5000 秒 / 拿不到唤醒事件（`$awakeAge=-1`）→ 三种照旧红（2026-12-14） |
 | RES-036 | **测试自己的 HTTP 超时也认「刚醒」**：延迟红线（RES-034）认了「刚醒」，但 `tests\lib\DshTest.ps1` 里 `Invoke-DshHttp` 的超时还是热态值（`Test-DshApiUp` 1200ms / `RUN-004` 3000ms / `RUN-013` 5000ms）。真机：`12-14 21:07:23` 唤醒后第一次 `/state.js` 6516ms（超过 3000ms）；`12-16 20:54:20` 唤醒后 `20:54:33 /scroll.js` 2515ms、`20:54:38~50 /state.js` 890~1156ms —— 刚醒时单跑 `RUN-004` 会假红。判据：①静态 —— `$script:DshHttpWakeTimeoutMs = 15000`、`Get-DshHttpTimeoutMs` 必须读共享的 `DshLatencyGraceSec` 并带「清醒秒数 < 宽限」与「只抬不降」两条；`Invoke-DshHttp` 的 `Timeout` / `ReadWriteTimeout` 都接到 `$effTimeout`，不许还直用 `$TimeoutMs`；②七形态 —— 刚醒 40/899 秒时 1200/3000/5000 → 15000、请求 20000 不被压低；醒满 900 秒 / 醒 5000 秒 / 无唤醒信息 → 原样返回（2026-12-16） |
 | RES-037 | **沙箱互斥体名按测试进程隔离**：`RES-024` / `RES-025` / `RES-026` / `RES-030` / `SEC-008` 的沙箱互斥体名写死了固定后缀（`hwmon_SANDBOX` / `wxmon_SBX` / `wxmon_HB` / `agentwatch_SBX` / `dshagent_SEC008`），而沙箱目录是 GUID 的、端口是动态的。2026-12-17 22:39「每日巡检」补跑起了自己的 `Run-Tests`，与本轮全量重叠：两份几乎同时跑到 `RES-025`，后到的沙箱 wxmon 拿不到锁直接 `exit 0` → `RES-025` 假红（中危）。判据（静态 6 处）：每个改名点所在行都必须带 `$PID`（或 `RES-028` 那处本来就有的 guid `$tag`），改名点不见了也报红（2026-12-17） |
+| RES-038 | **自检（`verify.ps1`）的「HTTP 接口」段认睡眠唤醒**：7 条 GET 原来全是固定 `-TimeoutSec 6`、失败一律 `Bad`，而睡眠醒来后第一次访问代理要先把页面从休眠文件换回内存（`dsh-agent.log` 实测：12-13 11:32:32 唤醒 +11s `/state.js` 6922ms、11:32:56 9484ms；12-14 21:07:44 +21s 6516ms；12-15 21:46:50 10781ms、21:48:42 41781ms）—— 唤醒窗口里跑自检会逐条报「GET /state.js 失败：操作已超时」→ 退出码 ≥1，而代理正常（与 §8-54/55/56 同族）。判据：①静态 9 条 —— 看 `$awakeAge`、默认 6 秒 / 窗内 15 秒 + 900 秒边界、`Invoke-WebRequest` 接 `$httpTimeoutSec`、不许剩写死的 `-TimeoutSec 6`、失败宽限要求 `$agentAlive` 与 `$hbFresh -or $hbSlept`、真 FAIL 路径不许删；②沙箱七形态（桩掉 `Invoke-WebRequest` 并记录用了多少秒超时：正常 / 刚醒 40s 心跳停在睡前 / 刚醒 899s 心跳新鲜 / 刚醒无心跳证据 / 进程已死 / 醒 5000s / 拿不到唤醒事件）（2026-12-18） |
 
 ### 60-data · 数据完整性（9 条）
 | 编号 | 查什么 |
@@ -221,7 +222,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1 -Intrusive
 | DAT-008 | **待办生成物整份替换**：`SyncTodoFile` 不许「先 `FileDelete(TODO_JS)` 再 `FileAppend`」（删成功后有「文件不存在」空窗，壁纸 10 秒热加载会读到空面板；删失败则追加在旧内容后面，每次同步再叠一份 `__TODO_TS`，只增不减且 `node --check` 照样过）；必须走 `WriteFileAtomic`（tmp + `FileMove`，`UTF-8-RAW` 与代理侧一致）。活体看真实 `todo-data.js` 是否只有 1 份定义（2026-11-10 修） |
 | DAT-009 | **图标重建失败时不毁旧图标**：在临时副本上把 `Add-Type` 换成必抛异常，验证「非 0 退出 + 旧图标原样保留 + `icons.new-*` 暂存目录清理干净 + stderr 有 `add-type` 提示」。判据用 `ProcessStartInfo` 起子进程（本机 PS 5.1 的 `Start-Process -RedirectStandard*` 有 bug，会以「测试手法坏了」的形状假红，2026-11-15 修） |
 
-合计 123 条。
+合计 124 条。
 
 ---
 
