@@ -144,6 +144,12 @@ Test-Case RES-005 '健壮' '数据落盘使用原子替换' medium {
     if ($wx -notmatch 'wx-data\.tmp') { $bad += 'wxmon.ps1 没写 tmp 文件' }
     elseif ($wx -notmatch 'Move-Item[^\r\n]*-Destination\s+\$outFile[^\r\n]*-Force') { $bad += 'wxmon.ps1 没把 tmp 原子覆盖到 wx-data.js' }
 
+    # 2026-12-20 再补一处：wxmon 的 wx-loc.json（天气城市缓存）原来是 WriteAllText 直写 ——
+    # 先截成 0 字节再补齐，撞上 Load-Loc（启动时 + 每 15 分钟缓存过期时）读到空/半截就当没缓存，退回 IP 重解析；
+    # 与 wx-data.js / hw-data.js 同一套判据：必须 tmp + Move-Item -Force 原子覆盖，不许再直写 $locFile。
+    if ($wx -notmatch 'Move-Item[^\r\n]*\$locFile[^\r\n]*-Force') { $bad += 'wxmon.ps1 的 Save-Loc 没把 wx-loc.json 原子覆盖（Move-Item -Force）' }
+    if ($wx -match 'WriteAllText\(\s*\$locFile\b') { $bad += 'wxmon.ps1 还在直写 wx-loc.json（WriteAllText）' }
+
     # AHK 侧：FileAppend(tmp) → FileMove(tmp, path, 1)
     $ahk = Read-Raw (Join-Path $root 'drawer\DesktopPage.ahk')
     if ($ahk -notmatch 'FileMove\(tmp,\s*path,\s*1\)') { $bad += 'DesktopPage.ahk 缺 tmp+FileMove 原子写' }
@@ -196,8 +202,28 @@ Test-Case RES-005 '健壮' '数据落盘使用原子替换' medium {
         } catch { $bad += ('Write-Atomic 活体跑挂了：' + $_.Exception.Message) }
         finally { try { [System.IO.Directory]::Delete($tmpA, $true) } catch { } }
     }
+    # wx-loc.json 活体（2026-12-20）：把 Save-Loc 取出来在临时目录真跑一次 —— 写得进、读得回、不留 .tmp
+    $mSL = [regex]::Match($wx, '(?s)function Save-Loc\([^)]*\)\s*\{.*?\r?\n\}')
+    if (-not $mSL.Success) { $bad += 'wxmon.ps1 里取不出 Save-Loc 函数体（行为段无法验证）' }
+    else {
+        $tmpW = Join-Path $env:TEMP ('dsh_saveloc_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        [void](New-Item -ItemType Directory -Path $tmpW -Force)
+        try {
+            $locF = Join-Path $tmpW 'wx-loc.json'
+            $sbW = [scriptblock]::Create('$locFile = ''' + $locF + '''; ' + $mSL.Value + '; Save-Loc @{ city = ''广州''; lat = 23.1; lon = 113.3; src = ''windows+nominatim'' }')
+            & $sbW
+            if (-not (Test-Path -LiteralPath $locF)) { $bad += 'Save-Loc 活体没写出 wx-loc.json' }
+            else {
+                $jo = [System.IO.File]::ReadAllText($locF, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+                if ($jo.city -ne '广州' -or -not $jo.ts) { $bad += ('Save-Loc 写出的内容不对：' + [System.IO.File]::ReadAllText($locF)) }
+            }
+            if (Test-Path -LiteralPath ($locF + '.tmp')) { $bad += 'Save-Loc 留下了 wx-loc.json.tmp（说明是复制而不是改名覆盖）' }
+        } catch { $bad += ('Save-Loc 活体跑挂了：' + $_.Exception.Message) }
+        finally { try { [System.IO.Directory]::Delete($tmpW, $true) } catch { } }
+    }
+
     if ($bad.Count -gt 0) { throw ($bad -join '；') }
-    'hw-data / wx-data / layout / todo / todo-data / dock 六处 + dock-add-host 两处（dock.txt / dock-add.state）都是 tmp + 原子覆盖'
+    'hw-data / wx-data / layout / todo / todo-data / wx-loc（2026-12-20 补）七处 + dock 与 dock-add-host 两处（dock.txt / dock-add.state）都是 tmp + 原子覆盖'
 } -Hint '不要用「先删再写」：进程被杀就丢布局；tmp 要同盘同目录（跨盘 Move 会退化成复制+删除）'
 
 Test-Case RES-006 '健壮' 'panel-rect 内容合法' low {
@@ -2679,3 +2705,88 @@ function Invoke-WebRequest {
 
     '唤醒窗口内单条超时 6→15 秒；真超时只在「刚醒 ≤900 秒 + 进程在 + 心跳有证据」时降为 info；醒够久 / 进程已死 / 无心跳证据 / 拿不到唤醒事件照旧红（静态 9 条 + 沙箱七形态）'
 } -Hint '症状：从睡眠唤醒后十几秒内跑 verify.ps1，报「GET /state.js 失败：操作已超时」，而 dsh-agent.log 同一时刻记的是第一次请求 6516~12078ms —— 冷 I/O 未预热，不是代理没监听'
+
+Test-Case RES-039 '健壮' 'ensure-all 守卫段拉起复核改比 mtime 前进（时钟跳一下不再把已拉起的守卫记成 start FAILED）' low {
+    # 2026-12-20：守卫段（patch B）拉起 SessionGuard 之后用「$a2 = now - mtime < 10 秒」确认，
+    # 这是单次年龄阈值 —— 系统时钟一旦往前跳（>10 秒，比如唤醒后 NTP 步进 / 校时），
+    # 新守卫明明刚写了心跳也会算出 >10 秒，日志写成「SessionGuard start FAILED … no fresh heartbeat in 8s」，
+    # 于是 ensure-all 每 2 分钟再拉一次（守卫有单实例互斥体不会多开，但日志每轮一条、真失败反而被噪音埋住）。
+    # 判据改成比文件 mtime 前进（先存 $gMtime0 = LastWriteTimeUtc，复核只看它有没有变大），与 RES-020 同一口径。
+    $root = Get-DshRoot
+    $ensRaw = Read-Raw (Join-Path $root 'drawer\ensure-all.ps1')
+    $gS = $ensRaw.IndexOf('# >>> SessionGuard patch B >>>')
+    $gE = $ensRaw.IndexOf('# <<< SessionGuard patch B <<<')
+    if ($gS -lt 0 -or $gE -le $gS) { throw 'ensure-all 里找不到游戏守卫自愈段（patch B）' }
+    $gSegRaw = $ensRaw.Substring($gS, $gE - $gS)
+    $gSeg = (($gSegRaw -split "`r?`n") | Where-Object { $_.TrimStart() -notlike '#*' }) -join "`n"
+
+    # ---- 静态：形状对不对 ----
+    if ($gSeg.IndexOf('LastWriteTimeUtc -gt $gMtime0') -lt 0) { throw '守卫段拉起复核不是比 mtime 前进（$a2 单次年龄阈值会受时钟跳动影响）' }
+    if ($gSeg -match '\$a2\s*-lt\s*10') { throw '守卫段还留着 $a2 -lt 10 的单次年龄阈值（改漏了）' }
+    $iCap = $gSeg.IndexOf('$gMtime0 = (Get-Item -LiteralPath $guardBeatF).LastWriteTimeUtc')
+    $iStart = $gSeg.IndexOf('[void][System.Diagnostics.Process]::Start($psi)')
+    if ($iCap -lt 0 -or $iStart -lt 0 -or $iCap -gt $iStart) { throw '$gMtime0 没在拉起守卫之前记下来（起点比完没意义）' }
+    if ($gSeg.IndexOf('LastWriteTimeUtc -gt $gMtime0') -gt $gSeg.IndexOf('$up = $true')) { throw '比 mtime 写在置 $up 之后（等于没判）' }
+    if ($gSeg -notmatch 'start FAILED') { throw '守卫拉起的真失败路径（start FAILED）被删了' }
+
+    # ---- 活体：整段取到沙箱里跑，Start 换成桩（只验拉起后的复核判据） ----
+    $tmp = Join-Path $env:TEMP ('dsh_guardconf_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    $guardDir = Join-Path $tmp 'SessionGuard'
+    [void](New-Item -ItemType Directory -Path $guardDir -Force)
+    $guardExe = Join-Path $guardDir 'SessionGuard.exe'
+    [IO.File]::WriteAllText($guardExe, '')
+    $hbF = Join-Path $guardDir 'guard-heartbeat.txt'
+    $out = Join-Path $tmp 'calls.txt'
+    try {
+        $head = @'
+$ErrorActionPreference = 'SilentlyContinue'
+$appDir = '__SAND__'
+$global:__hbFile = '__HB__'
+function Log([string]$m) { [IO.File]::AppendAllText('__OUT__', $m + "`n") }
+function Get-Process { param([string[]]$Name, [int[]]$Id, $ErrorAction) return @() }
+function Test-PredatesWake { return $false }
+function Get-ResumeAgeSec { return 30 }
+$global:__onStartHook = {
+    if ($global:__hbMode -eq 'fresh') {
+        [IO.File]::WriteAllText($global:__hbFile, 'beat')
+    } elseif ($global:__hbMode -eq 'jump') {
+        [IO.File]::WriteAllText($global:__hbFile, 'beat')
+        (Get-Item -LiteralPath $global:__hbFile).LastWriteTime = (Get-Date).AddSeconds(-60)
+    }
+}
+'@ -replace '__SAND__', $tmp -replace '__OUT__', $out -replace '__HB__', $hbF
+
+        $gSegSbx = $gSegRaw.Replace('Join-Path $env:LOCALAPPDATA ''SessionGuard\SessionGuard.exe''', ('''' + $guardExe + ''''))
+        if ($gSegSbx -notmatch [regex]::Escape($guardExe)) { throw '守卫段没换到沙箱路径（这段改写过，用例得跟着调）' }
+        $gSegSbx = $gSegSbx.Replace('[void][System.Diagnostics.Process]::Start($psi)', '& $global:__onStartHook')
+        if ($gSegSbx -notmatch '__onStartHook') { throw '守卫段的 Start 没被桩替换（拉起代码改动过，用例得跟着调）' }
+        $gSegSbx = $gSegSbx.Replace('-lt 8000', '-lt 1500').Replace('Start-Sleep -Milliseconds 300', 'Start-Sleep -Milliseconds 100')
+        $runner = [scriptblock]::Create($head + "`n" + $gSegSbx)
+
+        $forms = @(
+            @{ tag = 'fresh';   mode = 'fresh'; wantOk = $true  },
+            @{ tag = 'jump';    mode = 'jump';  wantOk = $true  },
+            @{ tag = 'noWrite'; mode = 'none';  wantOk = $false }
+        )
+        foreach ($f in $forms) {
+            [IO.File]::WriteAllText($out, '')
+            [IO.File]::WriteAllText($hbF, 'old')
+            (Get-Item -LiteralPath $hbF).LastWriteTime = (Get-Date).AddSeconds(-3000)
+            $global:__hbMode = $f.mode
+            & $runner
+            $txt = ''
+            try { $txt = [IO.File]::ReadAllText($out) } catch { }
+            if ($f.wantOk) {
+                if ($txt -notmatch 'SessionGuard restarted \(.*\), heartbeat ok') { throw ('「' + $f.tag + '」新守卫写了心跳（mtime 前进）却被记成失败：' + $txt) }
+                if ($txt -match 'start FAILED') { throw ('「' + $f.tag + '」同时出现 start FAILED：' + $txt) }
+            } else {
+                if ($txt -notmatch 'SessionGuard start FAILED') { throw ('「' + $f.tag + '」心跳文件没人写过却没判失败：' + $txt) }
+                if ($txt -match 'heartbeat ok') { throw ('「' + $f.tag + '」没写心跳却报 heartbeat ok：' + $txt) }
+            }
+        }
+    } finally {
+        try { [System.IO.Directory]::Delete($tmp, $true) } catch { }
+    }
+
+    '新守卫写了心跳（mtime 前进）→ 报心跳 ok，即使墙钟跳了 60 秒（年龄 >10s）也一样；心跳没人写 → 照旧判 start FAILED（静态 + 沙箱三形态）'
+} -Hint '症状：ensure-all.log 里 SessionGuard 每隔 2 分钟一条 start FAILED … no fresh heartbeat in 8s，而守卫进程其实一直在跑（单实例互斥体挡掉了重复拉起）'

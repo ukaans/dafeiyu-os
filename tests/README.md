@@ -167,14 +167,14 @@ powershell -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1 -Intrusive
 | RUN-017 | **兜底巡检自己在转吗**：整条自愈链只有一个定时驱动（计划任务 `DesktopPage Ensure` 每 2 分钟跑 `ensure-all.vbs`，抽屉/代理/看门狗/两个采样/滚轮桥/dock 宿主/守卫全靠它补），它既没有心跳、也只在「动手」时才写一行日志，而 `verify.ps1` 的任务段只看「存在且已启用」。判据分两半：①装机侧 —— `install.ps1` 建完任务后必须 `Set-ScheduledTask` 归一调度（`-AllowStartIfOnBatteries` / `-StartWhenAvailable`），否则 `schtasks /create` 的默认「只在交流电下启动」会让笔记本一拔电就整链静默停摆（本机 2026-12-08 实测 `DisallowStartIfOnBatteries=True` / `StartWhenAvailable=False`，对照 `DesktopPage Autostart` 三个值全反）；②运行侧 —— 本机任务的 `LastRunTime` 距今 ≤900s（这段若比机器清醒时长还长只记 info，睡眠不算停摆）、`LastTaskResult` ∈ {0, 267009}、`DisallowStartIfOnBatteries` 必须为假。命中只报 `warn`（挂 §8-48） |
 | RUN-018 | **登录启动链本身起得来吗**：`DesktopPage Autostart` 是整条链唯一的入口，它被禁用 / 触发器被关 / 动作指向的文件没了（仓库或安装目录搬过家）/ 调度退回「只在交流电下启动」，登录后屏幕上什么都不会变，而 `verify.ps1` 只报「已注册（Ready）」—— 与 `RUN-017` 同族，坏在入口而不是驱动者。判据：两个任务逐个查 `State` 不是 `Disabled`、动作参数里的 `.vbs` 落地文件必须存在（本机两处不对称：`Autostart` 带引号、`Ensure` 不带，正则要两种都认）、`DisallowStartIfOnBatteries` / `StopIfGoingOnBatteries` 为假、至少一个启用的触发器、`Autostart` 的 `LastTaskResult` ∈ {0, 267009, 267011}。命中只报 `warn`（挂 §8-48，2026-12-09） |
 
-### 50-resilience · 健壮性与容量（38 条）
+### 50-resilience · 健壮性与容量（39 条）
 | 编号 | 查什么 |
 |---|---|
 | RES-001 | `wheel.log` / `dsh-run.log` **有 256KB 轮转**（查写入方代码里的阈值 + `FileMove`/`Move-Item` 改名，不只看尺寸）+ 未超 1MB |
 | RES-002 | 有上限的 5 份日志未超限（2026-11-29 加 `dock-add-host.log`） |
 | RES-003 | 安装目录 `.bak` 堆积情况（`layout.bak`/`hidden.bak` 是 `--selftest` 的功能文件，不算堆积） |
 | RES-004 | `launch-queue.txt` 无残留（有残留=点了图标没反应） |
-| RES-005 | 数据落盘用 tmp + 原子覆盖（hw / wx / 代理侧 todo、todo-data、dock 六处，**外加 `dock-add-host.ps1` 的 `dock.txt` / `dock-add.state`**）。宿主那侧 2026-11-28 才补：它原来 `WriteAllLines` 直写，而 `dock.txt` 每次 `/dock.js` 都被读、`/launchpath.gif` 的白名单也读它 —— 静态四条（有 `Write-Atomic`、里面是 `Move-Item -Force`、不再 `WriteAllLines($dock)`、不再 `WriteAllText($state)`）+ 活体（把 `Write-Atomic` 取出来在临时目录真跑：内容换掉、不留 `.tmp`、目标不存在时也建得出来） |
+| RES-005 | 数据落盘用 tmp + 原子覆盖（hw / wx / 代理侧 todo、todo-data、dock 六处，**外加 `dock-add-host.ps1` 的 `dock.txt` / `dock-add.state`**）。宿主那侧 2026-11-28 才补：它原来 `WriteAllLines` 直写，而 `dock.txt` 每次 `/dock.js` 都被读、`/launchpath.gif` 的白名单也读它 —— 静态四条（有 `Write-Atomic`、里面是 `Move-Item -Force`、不再 `WriteAllLines($dock)`、不再 `WriteAllText($state)`）+ 活体（把 `Write-Atomic` 取出来在临时目录真跑：内容换掉、不留 `.tmp`、目标不存在时也建得出来）。**2026-12-20 再补**：`wxmon.ps1` 的 `Save-Loc` 写 `wx-loc.json`（天气城市缓存）原来是 `WriteAllText` 直写 —— 先截成 0 字节再补齐，撞上 `Load-Loc` 读到空/半截就当没缓存、退回 IP 重解析；判据加静态两条（`Move-Item … $locFile … -Force` 存在、不许再 `WriteAllText($locFile`）+ 活体（把 `Save-Loc` 取出来在临时目录真跑：写得进、读得回、不留 `.tmp`） |
 | RES-006 | `panel-rect.txt` 是 4 个 0..10000 的整数 |
 | RES-007 | 看门狗没有「还在发生」的重启风暴：①**`restart FAILED` 只报仍然失败的**——最近 60 分钟内失败过，或最后一次动手失败之后没有成功重启；几小时前排掉的历史失败写成 detail 不报红（机器满载时冷启动十几秒，看门狗会正常记一条 FAILED，下一轮就好了）；②「10 分钟内 ≥3 次」的风暴按**风暴窗口的最后一次**（`$burstEnd`，不是全局最后一次重启）算是否还在发生 —— 一次合法的单发自愈不该把几小时前的旧风暴重新标成"仍在发生"（2026-11-15 修） |
 | RES-008 | `start-all.log` **最近一轮**走到 `done`、无 `STILL DOWN`。按 `start: appDir=` 切轮次，不拿末尾 N 行一刀切（一轮只写 4~6 行，40 行窗口里能躺 8 轮，一次失败会连着红七八轮）；最新一轮若还在跑（无 `done` 且 ≤120 秒）先跳过、判上一轮；**没 `done` 又超过 120 秒 = 卡住了**（2026-11-05 `start-all.vbs` 漏 `Dim`，wscript 弹不可见模态框，日志停在中途、计划任务一直 `Running`，旧判据只会报 `STILL DOWN` 或干脆看不出来） |
@@ -208,6 +208,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1 -Intrusive
 | RES-036 | **测试自己的 HTTP 超时也认「刚醒」**：延迟红线（RES-034）认了「刚醒」，但 `tests\lib\DshTest.ps1` 里 `Invoke-DshHttp` 的超时还是热态值（`Test-DshApiUp` 1200ms / `RUN-004` 3000ms / `RUN-013` 5000ms）。真机：`12-14 21:07:23` 唤醒后第一次 `/state.js` 6516ms（超过 3000ms）；`12-16 20:54:20` 唤醒后 `20:54:33 /scroll.js` 2515ms、`20:54:38~50 /state.js` 890~1156ms —— 刚醒时单跑 `RUN-004` 会假红。判据：①静态 —— `$script:DshHttpWakeTimeoutMs = 15000`、`Get-DshHttpTimeoutMs` 必须读共享的 `DshLatencyGraceSec` 并带「清醒秒数 < 宽限」与「只抬不降」两条；`Invoke-DshHttp` 的 `Timeout` / `ReadWriteTimeout` 都接到 `$effTimeout`，不许还直用 `$TimeoutMs`；②七形态 —— 刚醒 40/899 秒时 1200/3000/5000 → 15000、请求 20000 不被压低；醒满 900 秒 / 醒 5000 秒 / 无唤醒信息 → 原样返回（2026-12-16） |
 | RES-037 | **沙箱互斥体名按测试进程隔离**：`RES-024` / `RES-025` / `RES-026` / `RES-030` / `SEC-008` 的沙箱互斥体名写死了固定后缀（`hwmon_SANDBOX` / `wxmon_SBX` / `wxmon_HB` / `agentwatch_SBX` / `dshagent_SEC008`），而沙箱目录是 GUID 的、端口是动态的。2026-12-17 22:39「每日巡检」补跑起了自己的 `Run-Tests`，与本轮全量重叠：两份几乎同时跑到 `RES-025`，后到的沙箱 wxmon 拿不到锁直接 `exit 0` → `RES-025` 假红（中危）。判据（静态 6 处）：每个改名点所在行都必须带 `$PID`（或 `RES-028` 那处本来就有的 guid `$tag`），改名点不见了也报红（2026-12-17） |
 | RES-038 | **自检（`verify.ps1`）的「HTTP 接口」段认睡眠唤醒**：7 条 GET 原来全是固定 `-TimeoutSec 6`、失败一律 `Bad`，而睡眠醒来后第一次访问代理要先把页面从休眠文件换回内存（`dsh-agent.log` 实测：12-13 11:32:32 唤醒 +11s `/state.js` 6922ms、11:32:56 9484ms；12-14 21:07:44 +21s 6516ms；12-15 21:46:50 10781ms、21:48:42 41781ms）—— 唤醒窗口里跑自检会逐条报「GET /state.js 失败：操作已超时」→ 退出码 ≥1，而代理正常（与 §8-54/55/56 同族）。判据：①静态 9 条 —— 看 `$awakeAge`、默认 6 秒 / 窗内 15 秒 + 900 秒边界、`Invoke-WebRequest` 接 `$httpTimeoutSec`、不许剩写死的 `-TimeoutSec 6`、失败宽限要求 `$agentAlive` 与 `$hbFresh -or $hbSlept`、真 FAIL 路径不许删；②沙箱七形态（桩掉 `Invoke-WebRequest` 并记录用了多少秒超时：正常 / 刚醒 40s 心跳停在睡前 / 刚醒 899s 心跳新鲜 / 刚醒无心跳证据 / 进程已死 / 醒 5000s / 拿不到唤醒事件）（2026-12-18） |
+| RES-039 | **`ensure-all` 守卫段拉起复核改比 mtime 前进**：守卫段（patch B）拉起 `SessionGuard` 后用 `$a2 = (Get-Date) - mtime < 10 秒` 确认，这是单次年龄阈值 —— 系统时钟往前跳一次（>10 秒，唤醒后 NTP/w32time 校正）就会把刚写了心跳的新守卫算出 >10 秒，记成 `SessionGuard start FAILED … no fresh heartbeat in 8s`，每 2 分钟一条噪音把真失败埋掉（守卫有单实例互斥体不会多开）。判据与 `RES-020` 同一口径：先存 `$gMtime0 = LastWriteTimeUtc`（必须在拉起之前），复核只看 `LastWriteTimeUtc -gt $gMtime0`，`$a2 -lt 10` 不许再出现。①静态 —— 比 mtime 的写法、捕获点在 `Start` 之前、判断在置 `$up` 之前、`start FAILED` 路径不许删；②沙箱三形态（整段取出来跑、`Start` 换桩，时钟跳 60 秒写心跳也必须判 ok、没人写心跳照旧判 FAILED）（2026-12-20） |
 
 ### 60-data · 数据完整性（9 条）
 | 编号 | 查什么 |
@@ -222,7 +223,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1 -Intrusive
 | DAT-008 | **待办生成物整份替换**：`SyncTodoFile` 不许「先 `FileDelete(TODO_JS)` 再 `FileAppend`」（删成功后有「文件不存在」空窗，壁纸 10 秒热加载会读到空面板；删失败则追加在旧内容后面，每次同步再叠一份 `__TODO_TS`，只增不减且 `node --check` 照样过）；必须走 `WriteFileAtomic`（tmp + `FileMove`，`UTF-8-RAW` 与代理侧一致）。活体看真实 `todo-data.js` 是否只有 1 份定义（2026-11-10 修） |
 | DAT-009 | **图标重建失败时不毁旧图标**：在临时副本上把 `Add-Type` 换成必抛异常，验证「非 0 退出 + 旧图标原样保留 + `icons.new-*` 暂存目录清理干净 + stderr 有 `add-type` 提示」。判据用 `ProcessStartInfo` 起子进程（本机 PS 5.1 的 `Start-Process -RedirectStandard*` 有 bug，会以「测试手法坏了」的形状假红，2026-11-15 修） |
 
-合计 124 条。
+合计 125 条。
 
 ---
 

@@ -331,7 +331,11 @@ function Save-Loc($l) {
             ts   = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
             city = $l.city; lat = $l.lat; lon = $l.lon; src = $l.src
         }
-        [System.IO.File]::WriteAllText($locFile, (ConvertTo-Json $o -Compress), (New-Object System.Text.UTF8Encoding($false)))
+        # 2026-12-20：tmp + 原子覆盖 —— 原来直写是先截空再写，撞上 Load-Loc 读到空/半截就当没缓存；
+        # -ErrorAction Stop 不能省（本脚本 $ErrorActionPreference 是 SilentlyContinue）
+        $tmpLoc = $locFile + '.tmp'
+        [System.IO.File]::WriteAllText($tmpLoc, (ConvertTo-Json $o -Compress), (New-Object System.Text.UTF8Encoding($false)))
+        Move-Item -LiteralPath $tmpLoc -Destination $locFile -Force -ErrorAction Stop
     } catch { }
 }
 

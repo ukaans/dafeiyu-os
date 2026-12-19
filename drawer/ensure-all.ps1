@@ -518,6 +518,12 @@ if (Test-Path -LiteralPath $guardExe) {
         }
     }
     if ($restart) {
+        # 2026-12-20：拉起后的复核改成比心跳文件 mtime 前进，不再用「now - mtime < 10」的单次年龄阈值 ——
+        # 时钟一次跳动（>10 秒，例如醒后 w32time 校正）会把真的写了心跳的新守卫记成 start FAILED。
+        $gMtime0 = [DateTime]::MinValue
+        try {
+            if (Test-Path -LiteralPath $guardBeatF) { $gMtime0 = (Get-Item -LiteralPath $guardBeatF).LastWriteTimeUtc }
+        } catch { }
         $psi = New-Object System.Diagnostics.ProcessStartInfo
         $psi.FileName = $guardExe
         $psi.WorkingDirectory = $guardDir
@@ -530,8 +536,9 @@ if (Test-Path -LiteralPath $guardExe) {
             while ((([Environment]::TickCount - $t0) -lt 8000)) {
                 Start-Sleep -Milliseconds 300
                 if (Test-Path -LiteralPath $guardBeatF) {
-                    $a2 = ((Get-Date) - (Get-Item -LiteralPath $guardBeatF).LastWriteTime).TotalSeconds
-                    if ($a2 -lt 10) { $up = $true; break }
+                    try {
+                        if ((Get-Item -LiteralPath $guardBeatF).LastWriteTimeUtc -gt $gMtime0) { $up = $true; break }
+                    } catch { }
                 }
             }
         } catch { }
