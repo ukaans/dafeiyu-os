@@ -365,7 +365,12 @@ foreach ($sp in $samplers) {
     if (-not (Test-Path $sp.script)) { continue }
     $spPid = ReadPid $sp.pidF
     $spAge = -1
-    if (Test-Path $sp.hbF) { $spAge = [int]((Get-Date) - (Get-Item $sp.hbF).LastWriteTime).TotalSeconds }
+    $spMtime = $null
+    if (Test-Path $sp.hbF) {
+        $spHbItem = Get-Item $sp.hbF
+        $spAge = [int]((Get-Date) - $spHbItem.LastWriteTime).TotalSeconds
+        $spMtime = $spHbItem.LastWriteTimeUtc
+    }
     $spArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', ('"' + $sp.script + '"'))
     if (-not (ProcAlive $spPid)) {
         StartHidden 'powershell.exe' $spArgs
@@ -401,14 +406,20 @@ foreach ($sp in $samplers) {
             # 心跳老了先复核再杀：机器刚从睡眠恢复时心跳本来就是旧的（写不出来），而 wxmon 一轮
             # 300s —— 只看一次 mtime 会在唤醒后的窗口里误杀一个正在跑的采样进程（2026-11-25 的
             # 「睡眠冻结计时」就是这么来的）。2 秒内 mtime 前进了 = 它还在转，记一行就放走。
+            # 判据必须是「文件 mtime 真的前进了」（直接比 LastWriteTimeUtc），不能比两次各自算出来
+            # 的年龄：2026-12-19 唤醒后 w32time 把系统时钟往回拨了 5.2 秒（Kernel-General 1 记
+            # -5222 ms），文件一个字节都没动，$recheck -lt $spAge 照样成立 —— 真卡死的采样进程被
+            # 当成 refreshed 放走（RES-020 沙箱形态二当场报红）。
             $recheck = -1
+            $refreshed = $false
             for ($i = 0; $i -lt 3; $i++) {
                 Start-Sleep -Milliseconds 700
                 if (-not (Test-Path $sp.hbF)) { break }
-                $recheck = [int]((Get-Date) - (Get-Item $sp.hbF).LastWriteTime).TotalSeconds
-                if ($recheck -lt $spAge) { break }
+                $hbNow = Get-Item $sp.hbF
+                $recheck = [int]((Get-Date) - $hbNow.LastWriteTime).TotalSeconds
+                if ($spMtime -and $hbNow.LastWriteTimeUtc -gt $spMtime) { $refreshed = $true; break }
             }
-            if ($recheck -ge 0 -and $recheck -lt $spAge) {
+            if ($refreshed) {
                 Log ('ensure: ' + $sp.name + ' heartbeat refreshed (' + $spAge + 's -> ' + $recheck + 's), left alone')
             } else {
                 & taskkill.exe /PID $spPid /T /F 2>&1 | Out-Null

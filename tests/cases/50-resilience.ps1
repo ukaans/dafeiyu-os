@@ -915,6 +915,12 @@ Test-Case RES-020 '健壮' '采样进程看护：缺失才补、心跳老了才�
     if ($seg -notmatch "' missing \(pid='") { throw '采样段没有「pid 不在才补起」的分支' }
     if ($seg -notmatch "' hung \(no heartbeat '") { throw '采样段卡死时没留痕（事后不知道它被谁杀过）' }
     if ($seg -notmatch 'heartbeat refreshed') { throw '采样段没有「复核后心跳前进了就放走」的分支（机器刚唤醒时心跳本来就是旧的，照旧杀会误杀正在跑的采样）' }
+    # 2026-12-19：复核判据必须是「心跳文件 mtime 真的前进了」（比 LastWriteTimeUtc），
+    # 不能比两次各自算出来的年龄 —— 唤醒后 w32time 把时钟回拨 5.2 秒，文件没动也会得出
+    # $recheck < $spAge，真卡死的采样进程被当成 refreshed 放走（RES-020 形态二当场报红）。
+    $segCode = (($seg -split "\r?\n") | Where-Object { $_.TrimStart() -notlike '#*' }) -join "`n"
+    if ($segCode -notmatch 'LastWriteTimeUtc -gt \$spMtime') { throw '采样段复核「心跳前进了」不是比文件 mtime（比两次年龄会被时钟回拨骗过）' }
+    if ($segCode -match '\$recheck\s*-lt\s*\$spAge') { throw '采样段还在用两次年龄相减判「心跳前进了」（时钟回拨会让卡死进程被当成 refreshed）' }
 
     # 阈值还有一个副本在 verify.ps1（人手跑自检时要能看见这两个采样进程）。两处必须同源 ——
     # 同一常量写两处是本仓库的老病（端口写过九处、summon 命令表写过四处）：改了一处忘了另一处，
@@ -944,7 +950,7 @@ Test-Case RES-020 '健壮' '采样进程看护：缺失才补、心跳老了才�
         $hwHb = Join-Path $tmp 'hwmon.hb'
         $wxPf = Join-Path $tmp 'wxmon.pid'
         $hwPf = Join-Path $tmp 'hwmon.pid'
-        $head = @'
+        $headRaw = @'
 $appDir = '__SAND__'
 $fakePid = __FAKE__
 $ErrorActionPreference = 'SilentlyContinue'
@@ -953,8 +959,23 @@ function ReadPid([string]$p) { if (Test-Path -LiteralPath $p) { return $fakePid 
 function ProcAlive([int]$q) { return ($q -eq $fakePid) }
 function StartHidden([string]$exe, [string[]]$argv) { [IO.File]::AppendAllText('__OUT__', 'start' + "`n") }
 function Get-ResumeAgeSec { return -1 }   # 唤醒档：-1 = 查不到，这几条用例验的是别的分支
+$__clock = @{ n = 0; back = __BACK__ }
+function Get-Date {
+    $__clock.n = $__clock.n + 1
+    if ($__clock.back -and $__clock.n -gt 1) { return ([datetime]::Now).AddSeconds(-10) }
+    return [datetime]::Now
+}
+$__sleepHook = __HOOK__
+function Start-Sleep {
+    param([int]$Milliseconds = 0, [int]$Seconds = 0)
+    if ($__sleepHook) { & $__sleepHook }
+}
 '@ -replace '__SAND__', $tmp -replace '__OUT__', $out -replace '__FAKE__', "$fakePid"
+        $head = $headRaw.Replace('__BACK__', '$false').Replace('__HOOK__', '$null')
         $runner = [scriptblock]::Create($head + "`n" + $seg)
+        $runnerClock = [scriptblock]::Create($headRaw.Replace('__BACK__', '$true').Replace('__HOOK__', '$null') + "`n" + $seg)
+        $touchHook = "{ (Get-Item -LiteralPath '" + ($wxHb.Replace("'", "''")) + "').LastWriteTime = (Get-Date) }"
+        $runnerTouch = [scriptblock]::Create($headRaw.Replace('__BACK__', '$false').Replace('__HOOK__', $touchHook) + "`n" + $seg)
 
         # 形态一：两个 pid 都不在 → 各恰好补起一次
         [IO.File]::WriteAllText($out, '')
@@ -985,11 +1006,33 @@ function Get-ResumeAgeSec { return -1 }   # 唤醒档：-1 = 查不到，这几�
         $c3 = [IO.File]::ReadAllText($out)
         if ($c3 -match '(?m)^start$') { throw ('心跳新鲜时仍然重拉了采样进程（会把正在采样的进程杀掉）：' + $c3) }
         if ($c3 -match 'hung') { throw ('心跳新鲜时被判成卡死：' + $c3) }
+        if ($c3 -match 'refreshed') { throw ('心跳新鲜时仍走到复核分支：' + $c3) }
+
+        # 形态四（2026-12-19 真机）：复核窗口里系统时钟被回拨（唤醒后 w32time 实测 -5.2 秒）→
+        # 文件 mtime 一动不动也必须判卡死。旧判据用两次年龄相减（1990 < 2000）会把卡死当成 refreshed。
+        (Get-Item -LiteralPath $wxHb).LastWriteTime = (Get-Date).AddSeconds(-2000)
+        (Get-Item -LiteralPath $hwHb).LastWriteTime = (Get-Date).AddSeconds(-2)
+        [IO.File]::WriteAllText($out, '')
+        & $runnerClock
+        $c4 = [IO.File]::ReadAllText($out)
+        if ($c4 -match 'refreshed') { throw ('时钟回拨被当成「心跳前进了」（卡死采样会被放走）：' + $c4) }
+        if ($c4 -notmatch 'wxmon hung') { throw ('时钟回拨时没有判 wxmon 卡死：' + $c4) }
+        if (([regex]::Matches($c4, '(?m)^start$')).Count -ne 1) { throw ('时钟回拨形态下启动次数不对：' + $c4) }
+
+        # 形态五：复核窗口里心跳文件真的被写了一次（mtime 前进）→ 记 refreshed 放走、零重拉
+        (Get-Item -LiteralPath $wxHb).LastWriteTime = (Get-Date).AddSeconds(-2000)
+        (Get-Item -LiteralPath $hwHb).LastWriteTime = (Get-Date).AddSeconds(-2)
+        [IO.File]::WriteAllText($out, '')
+        & $runnerTouch
+        $c5 = [IO.File]::ReadAllText($out)
+        if ($c5 -notmatch 'wxmon heartbeat refreshed') { throw ('心跳真的前进时没有记 refreshed：' + $c5) }
+        if ($c5 -match '(?m)^start$') { throw ('心跳真的前进时仍杀了采样进程：' + $c5) }
+        if ($c5 -match 'wxmon hung') { throw ('心跳真的前进时仍判卡死：' + $c5) }
     } finally {
         try { [System.IO.Directory]::Delete($tmp, $true) } catch { }
     }
 
-    'wxmon 900s / hwmon 180s 心跳老了才杀 + 当场重拉；pid 缺失才补；心跳新鲜时零动作（静态 + 沙箱活体三形态）'
+    'wxmon 900s / hwmon 180s 心跳老了才杀 + 当场重拉；pid 缺失才补；心跳新鲜时零动作（静态 + 沙箱活体五形态，含时钟回拨 / 心跳真前进）'
 } -Hint '这段是「进程在但循环不动」唯一的自动恢复手段（2026-11-24 wxmon 12 小时不写盘）；改 ensure-all 时别把它删了，也别把 hwmon 拿掉'
 
 Test-Case RES-021 '健壮' '睡眠恢复后采样不拖延（排程按墙钟，不按 Start-Sleep）' medium {
