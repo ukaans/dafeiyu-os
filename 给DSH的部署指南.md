@@ -89,6 +89,8 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 安装脚本做了 5 件事：复制 `drawer\` → 安装目录；复制 `wallpaper\` → Lively 库；建空数据文件；建两个计划任务（`DesktopPage Autostart` 登录自启、`DesktopPage Ensure` 每 2 分钟兜底巡检）；立刻运行一次。
 
+> 建完任务后脚本还会用 `Set-ScheduledTask` 把两者的调度设置归一（**电池供电也启动 / 错过补跑 / 切到电池不停**）。原因：`schtasks /create` 的默认值是「只在交流电下启动」，笔记本一拔电源兜底巡检就不再跑，而屏幕上什么都不会变（2026-12-08 实测本机就是这样，见 `docs\项目地图.md` §8-48）。
+
 > 壁纸数据落点（`hw-data.js` / `wx-data.js` / `todo-data.js` 写哪个目录）**不用配**：三个采样脚本会自己按「`DSH_WALLPAPER` → Lively `WallpaperLayout.json` 里当前应用的壁纸目录 → 库里含 `dsh.js` 的最新一份」解析。机器上同时有多份壁纸副本时，只有 Lively 自己知道哪份在显示。
 
 **如果计划任务创建失败**（非管理员偶发）：脚本会把该执行的命令打印出来，用管理员 PowerShell 跑一遍即可。没有计划任务也能用：手动双击 `%LOCALAPPDATA%\DesktopPage\start-all.vbs`。

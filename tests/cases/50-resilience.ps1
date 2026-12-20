@@ -144,6 +144,12 @@ Test-Case RES-005 '健壮' '数据落盘使用原子替换' medium {
     if ($wx -notmatch 'wx-data\.tmp') { $bad += 'wxmon.ps1 没写 tmp 文件' }
     elseif ($wx -notmatch 'Move-Item[^\r\n]*-Destination\s+\$outFile[^\r\n]*-Force') { $bad += 'wxmon.ps1 没把 tmp 原子覆盖到 wx-data.js' }
 
+    # 2026-12-20 再补一处：wxmon 的 wx-loc.json（天气城市缓存）原来是 WriteAllText 直写 ——
+    # 先截成 0 字节再补齐，撞上 Load-Loc（启动时 + 每 15 分钟缓存过期时）读到空/半截就当没缓存，退回 IP 重解析；
+    # 与 wx-data.js / hw-data.js 同一套判据：必须 tmp + Move-Item -Force 原子覆盖，不许再直写 $locFile。
+    if ($wx -notmatch 'Move-Item[^\r\n]*\$locFile[^\r\n]*-Force') { $bad += 'wxmon.ps1 的 Save-Loc 没把 wx-loc.json 原子覆盖（Move-Item -Force）' }
+    if ($wx -match 'WriteAllText\(\s*\$locFile\b') { $bad += 'wxmon.ps1 还在直写 wx-loc.json（WriteAllText）' }
+
     # AHK 侧：FileAppend(tmp) → FileMove(tmp, path, 1)
     $ahk = Read-Raw (Join-Path $root 'drawer\DesktopPage.ahk')
     if ($ahk -notmatch 'FileMove\(tmp,\s*path,\s*1\)') { $bad += 'DesktopPage.ahk 缺 tmp+FileMove 原子写' }
@@ -196,8 +202,28 @@ Test-Case RES-005 '健壮' '数据落盘使用原子替换' medium {
         } catch { $bad += ('Write-Atomic 活体跑挂了：' + $_.Exception.Message) }
         finally { try { [System.IO.Directory]::Delete($tmpA, $true) } catch { } }
     }
+    # wx-loc.json 活体（2026-12-20）：把 Save-Loc 取出来在临时目录真跑一次 —— 写得进、读得回、不留 .tmp
+    $mSL = [regex]::Match($wx, '(?s)function Save-Loc\([^)]*\)\s*\{.*?\r?\n\}')
+    if (-not $mSL.Success) { $bad += 'wxmon.ps1 里取不出 Save-Loc 函数体（行为段无法验证）' }
+    else {
+        $tmpW = Join-Path $env:TEMP ('dsh_saveloc_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        [void](New-Item -ItemType Directory -Path $tmpW -Force)
+        try {
+            $locF = Join-Path $tmpW 'wx-loc.json'
+            $sbW = [scriptblock]::Create('$locFile = ''' + $locF + '''; ' + $mSL.Value + '; Save-Loc @{ city = ''广州''; lat = 23.1; lon = 113.3; src = ''windows+nominatim'' }')
+            & $sbW
+            if (-not (Test-Path -LiteralPath $locF)) { $bad += 'Save-Loc 活体没写出 wx-loc.json' }
+            else {
+                $jo = [System.IO.File]::ReadAllText($locF, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+                if ($jo.city -ne '广州' -or -not $jo.ts) { $bad += ('Save-Loc 写出的内容不对：' + [System.IO.File]::ReadAllText($locF)) }
+            }
+            if (Test-Path -LiteralPath ($locF + '.tmp')) { $bad += 'Save-Loc 留下了 wx-loc.json.tmp（说明是复制而不是改名覆盖）' }
+        } catch { $bad += ('Save-Loc 活体跑挂了：' + $_.Exception.Message) }
+        finally { try { [System.IO.Directory]::Delete($tmpW, $true) } catch { } }
+    }
+
     if ($bad.Count -gt 0) { throw ($bad -join '；') }
-    'hw-data / wx-data / layout / todo / todo-data / dock 六处 + dock-add-host 两处（dock.txt / dock-add.state）都是 tmp + 原子覆盖'
+    'hw-data / wx-data / layout / todo / todo-data / wx-loc（2026-12-20 补）七处 + dock 与 dock-add-host 两处（dock.txt / dock-add.state）都是 tmp + 原子覆盖'
 } -Hint '不要用「先删再写」：进程被杀就丢布局；tmp 要同盘同目录（跨盘 Move 会退化成复制+删除）'
 
 Test-Case RES-006 '健壮' 'panel-rect 内容合法' low {
@@ -642,15 +668,21 @@ Test-Case RES-014 '健壮' '文件召唤：删掉才算消费（AHK SummonTick�
     }
     $sf = Join-Path $inst 'summon.cmd'
     $before = & $countDiag $log
-    [System.IO.File]::WriteAllText($sf, 'diag', (New-Object System.Text.UTF8Encoding($false)))
     $after = $before
-    for ($k = 0; $k -lt 12; $k++) {
-        Start-Sleep -Milliseconds 250
-        $after = & $countDiag $log
-        if ($after -gt $before) { break }
+    # 给两次机会：AHK 的 FileAppend 偶发失败（杀软在扫 / 有进程正好把 wheel.log 占住），而
+    # LogWrite 的 try 没有 catch —— 那一行会被静默吞掉（2026-12-05 12:33 实测：`audit.log` 里
+    # 两行 `summon cmd=diag`，`wheel.log` 只多一行；隔几分钟手写两次都正常落地）。
+    # 「一次没落地」只当成需要重试的现象，两次都没落地才判红。
+    for ($attempt = 0; $attempt -lt 2 -and $after -le $before; $attempt++) {
+        [System.IO.File]::WriteAllText($sf, 'diag', (New-Object System.Text.UTF8Encoding($false)))
+        for ($k = 0; $k -lt 12; $k++) {
+            Start-Sleep -Milliseconds 250
+            $after = & $countDiag $log
+            if ($after -gt $before) { break }
+        }
     }
     if ($after -le $before) {
-        throw ('静态判据齐全，但活体 diag 没落地（diag 行 ' + $before + ' → ' + $after + '）—— 复核把正常命令也挡掉了')
+        throw ('静态判据齐全，但活体 diag 两次都没落到 wheel.log（diag 行 ' + $before + ' → ' + $after + '）—— 要么复核把正常命令也挡掉了，要么抽屉的日志通道断了（先看 wheel.log 还在不在增长）')
     }
     if (Test-Path -LiteralPath $sf) { throw 'diag 落了日志，但 summon.cmd 没被消费掉（文件还在）' }
     ('SummonTick 删完复核、删不掉不派发；活体 diag 落地并被消费（diag 行 ' + $before + ' → ' + $after + '）')
@@ -909,6 +941,12 @@ Test-Case RES-020 '健壮' '采样进程看护：缺失才补、心跳老了才�
     if ($seg -notmatch "' missing \(pid='") { throw '采样段没有「pid 不在才补起」的分支' }
     if ($seg -notmatch "' hung \(no heartbeat '") { throw '采样段卡死时没留痕（事后不知道它被谁杀过）' }
     if ($seg -notmatch 'heartbeat refreshed') { throw '采样段没有「复核后心跳前进了就放走」的分支（机器刚唤醒时心跳本来就是旧的，照旧杀会误杀正在跑的采样）' }
+    # 2026-12-19：复核判据必须是「心跳文件 mtime 真的前进了」（比 LastWriteTimeUtc），
+    # 不能比两次各自算出来的年龄 —— 唤醒后 w32time 把时钟回拨 5.2 秒，文件没动也会得出
+    # $recheck < $spAge，真卡死的采样进程被当成 refreshed 放走（RES-020 形态二当场报红）。
+    $segCode = (($seg -split "\r?\n") | Where-Object { $_.TrimStart() -notlike '#*' }) -join "`n"
+    if ($segCode -notmatch 'LastWriteTimeUtc -gt \$spMtime') { throw '采样段复核「心跳前进了」不是比文件 mtime（比两次年龄会被时钟回拨骗过）' }
+    if ($segCode -match '\$recheck\s*-lt\s*\$spAge') { throw '采样段还在用两次年龄相减判「心跳前进了」（时钟回拨会让卡死进程被当成 refreshed）' }
 
     # 阈值还有一个副本在 verify.ps1（人手跑自检时要能看见这两个采样进程）。两处必须同源 ——
     # 同一常量写两处是本仓库的老病（端口写过九处、summon 命令表写过四处）：改了一处忘了另一处，
@@ -938,7 +976,7 @@ Test-Case RES-020 '健壮' '采样进程看护：缺失才补、心跳老了才�
         $hwHb = Join-Path $tmp 'hwmon.hb'
         $wxPf = Join-Path $tmp 'wxmon.pid'
         $hwPf = Join-Path $tmp 'hwmon.pid'
-        $head = @'
+        $headRaw = @'
 $appDir = '__SAND__'
 $fakePid = __FAKE__
 $ErrorActionPreference = 'SilentlyContinue'
@@ -946,8 +984,24 @@ function Log([string]$m) { [IO.File]::AppendAllText('__OUT__', 'log:' + $m + "`n
 function ReadPid([string]$p) { if (Test-Path -LiteralPath $p) { return $fakePid } return 0 }
 function ProcAlive([int]$q) { return ($q -eq $fakePid) }
 function StartHidden([string]$exe, [string[]]$argv) { [IO.File]::AppendAllText('__OUT__', 'start' + "`n") }
+function Get-ResumeAgeSec { return -1 }   # 唤醒档：-1 = 查不到，这几条用例验的是别的分支
+$__clock = @{ n = 0; back = __BACK__ }
+function Get-Date {
+    $__clock.n = $__clock.n + 1
+    if ($__clock.back -and $__clock.n -gt 1) { return ([datetime]::Now).AddSeconds(-10) }
+    return [datetime]::Now
+}
+$__sleepHook = __HOOK__
+function Start-Sleep {
+    param([int]$Milliseconds = 0, [int]$Seconds = 0)
+    if ($__sleepHook) { & $__sleepHook }
+}
 '@ -replace '__SAND__', $tmp -replace '__OUT__', $out -replace '__FAKE__', "$fakePid"
+        $head = $headRaw.Replace('__BACK__', '$false').Replace('__HOOK__', '$null')
         $runner = [scriptblock]::Create($head + "`n" + $seg)
+        $runnerClock = [scriptblock]::Create($headRaw.Replace('__BACK__', '$true').Replace('__HOOK__', '$null') + "`n" + $seg)
+        $touchHook = "{ (Get-Item -LiteralPath '" + ($wxHb.Replace("'", "''")) + "').LastWriteTime = (Get-Date) }"
+        $runnerTouch = [scriptblock]::Create($headRaw.Replace('__BACK__', '$false').Replace('__HOOK__', $touchHook) + "`n" + $seg)
 
         # 形态一：两个 pid 都不在 → 各恰好补起一次
         [IO.File]::WriteAllText($out, '')
@@ -978,11 +1032,33 @@ function StartHidden([string]$exe, [string[]]$argv) { [IO.File]::AppendAllText('
         $c3 = [IO.File]::ReadAllText($out)
         if ($c3 -match '(?m)^start$') { throw ('心跳新鲜时仍然重拉了采样进程（会把正在采样的进程杀掉）：' + $c3) }
         if ($c3 -match 'hung') { throw ('心跳新鲜时被判成卡死：' + $c3) }
+        if ($c3 -match 'refreshed') { throw ('心跳新鲜时仍走到复核分支：' + $c3) }
+
+        # 形态四（2026-12-19 真机）：复核窗口里系统时钟被回拨（唤醒后 w32time 实测 -5.2 秒）→
+        # 文件 mtime 一动不动也必须判卡死。旧判据用两次年龄相减（1990 < 2000）会把卡死当成 refreshed。
+        (Get-Item -LiteralPath $wxHb).LastWriteTime = (Get-Date).AddSeconds(-2000)
+        (Get-Item -LiteralPath $hwHb).LastWriteTime = (Get-Date).AddSeconds(-2)
+        [IO.File]::WriteAllText($out, '')
+        & $runnerClock
+        $c4 = [IO.File]::ReadAllText($out)
+        if ($c4 -match 'refreshed') { throw ('时钟回拨被当成「心跳前进了」（卡死采样会被放走）：' + $c4) }
+        if ($c4 -notmatch 'wxmon hung') { throw ('时钟回拨时没有判 wxmon 卡死：' + $c4) }
+        if (([regex]::Matches($c4, '(?m)^start$')).Count -ne 1) { throw ('时钟回拨形态下启动次数不对：' + $c4) }
+
+        # 形态五：复核窗口里心跳文件真的被写了一次（mtime 前进）→ 记 refreshed 放走、零重拉
+        (Get-Item -LiteralPath $wxHb).LastWriteTime = (Get-Date).AddSeconds(-2000)
+        (Get-Item -LiteralPath $hwHb).LastWriteTime = (Get-Date).AddSeconds(-2)
+        [IO.File]::WriteAllText($out, '')
+        & $runnerTouch
+        $c5 = [IO.File]::ReadAllText($out)
+        if ($c5 -notmatch 'wxmon heartbeat refreshed') { throw ('心跳真的前进时没有记 refreshed：' + $c5) }
+        if ($c5 -match '(?m)^start$') { throw ('心跳真的前进时仍杀了采样进程：' + $c5) }
+        if ($c5 -match 'wxmon hung') { throw ('心跳真的前进时仍判卡死：' + $c5) }
     } finally {
         try { [System.IO.Directory]::Delete($tmp, $true) } catch { }
     }
 
-    'wxmon 900s / hwmon 180s 心跳老了才杀 + 当场重拉；pid 缺失才补；心跳新鲜时零动作（静态 + 沙箱活体三形态）'
+    'wxmon 900s / hwmon 180s 心跳老了才杀 + 当场重拉；pid 缺失才补；心跳新鲜时零动作（静态 + 沙箱活体五形态，含时钟回拨 / 心跳真前进）'
 } -Hint '这段是「进程在但循环不动」唯一的自动恢复手段（2026-11-24 wxmon 12 小时不写盘）；改 ensure-all 时别把它删了，也别把 hwmon 拿掉'
 
 Test-Case RES-021 '健壮' '睡眠恢复后采样不拖延（排程按墙钟，不按 Start-Sleep）' medium {
@@ -1006,12 +1082,21 @@ Test-Case RES-021 '健壮' '睡眠恢复后采样不拖延（排程按墙钟，�
     if ($wx -notmatch 'Start-Sleep -Seconds 5') { throw 'wxmon 的墙钟轮询粒度不是 5 秒（醒来后可能白等几十秒）' }
     # 睡过头要留痕：否则「醒来数据是旧的」只能靠猜
     if ($wx -notmatch 'wake gap') { throw 'wxmon 睡过头没有留痕（wake gap …）' }
+    # 2026-12-09 补：上面那行只覆盖「等待期间」睡着。若睡眠从一轮的「开工之后」开始（休眠会冻结
+    # 正在等的 HTTP 请求），醒来后这一轮带着超时结束、$roundEnd 变成醒来后的时刻，
+    # wake gap 永远不出现 —— 当天 08:02 睡下、21:37 醒来那段 13.6 小时在 wxmon.log 里
+    # 一个字都没有，旁边只有一条看起来像「天气源超时」的假故障。判据先剥整行注释再匹配
+    #（这段解释本身就写在注释里，不剥会自己判自己）。
+    $wxCode = (($wx -split "`r?`n") | Where-Object { $_.TrimStart() -notlike '#*' }) -join "`n"
+    if ($wxCode -notmatch '\$roundT0\s*=\s*Get-Date') { throw 'wxmon 没有记录一轮的开工时刻（$roundT0），「开工后才睡着」那一轮跨睡眠就查不出来' }
+    if ($wxCode -notmatch 'round span') { throw 'wxmon 没有「一轮开工期间睡着」的留痕（round span …）—— wake gap 只在等待期睡着时才写得出来' }
+    if ($wxCode -notmatch '\$roundSpan -gt 120') { throw 'wxmon 的跨睡眠判据没有 120 秒边界（正常一轮最长约 40 秒，边界太松等于把这条关掉）' }
 
     # 对照：hwmon 2s 一轮，睡眠冻结 2 秒可以忽略，不该跟着改（避免为了统一而引入新风险）
     $hw = Read-Raw (Join-Path $root 'drawer\hwmon.ps1')
     if ($hw -match '\$deadline\s*=\s*\(Get-Date\)') { throw 'hwmon 也改成了墙钟排程：它 2 秒一轮，睡眠冻结可忽略，不必冒这个险' }
 
-    'wxmon 按墙钟排程（5 秒粒度）+ 睡过头留痕；hwmon 保持 2 秒直睡'
+    'wxmon 按墙钟排程（5 秒粒度）+ 睡过头留痕（等待期 wake gap / 开工期 round span 两种）；hwmon 保持 2 秒直睡'
 } -Hint '症状：合盖/睡眠唤醒后天气面板显示昨晚的天气，几分钟后自己变对。这条一旦退回 Start-Sleep，睡醒延迟就回来了'
 
 Test-Case RES-022 '健壮' '代理看护：不健康时既不许杀也不许补起（沙箱活体）' medium {
@@ -1050,6 +1135,7 @@ function ReadPid([string]$p) { if (Test-Path -LiteralPath $p) { return $fakePid 
 function ProcAlive([int]$q) { return ($q -eq $fakePid) }
 function AgentHealthy { return [bool]$global:__dshHealthy }
 function StartHidden([string]$exe, [string[]]$argv) { [IO.File]::AppendAllText('__OUT__', 'start' + "`n") }
+function Get-ResumeAgeSec { return -1 }   # 唤醒档：-1 = 查不到，这几条用例验的是别的分支
 '@ -replace '__SAND__', $tmp -replace '__OUT__', $out -replace '__FAKE__', "$fakePid"
         $runner = [scriptblock]::Create($head + "`n" + $seg)
 
@@ -1147,6 +1233,7 @@ $ErrorActionPreference = 'SilentlyContinue'
 function Log([string]$m) { [IO.File]::AppendAllText('__OUT__', 'log:' + $m + "`n") }
 function Test-Mutex([string]$n) { return [bool]$global:__dshMtx }
 function StartHidden([string]$exe, [string[]]$argv) { [IO.File]::AppendAllText('__OUT__', 'start' + "`n") }
+function Get-ResumeAgeSec { return -1 }   # 唤醒档：-1 = 查不到，这几条用例验的是别的分支
 '@ -replace '__SAND__', $tmp -replace '__OUT__', $out
         $runner = [scriptblock]::Create($head + "`n" + $seg)
 
@@ -1228,7 +1315,7 @@ Test-Case RES-024 '健壮' '采样写盘失败要留痕（心跳新鲜 ≠ 数�
 
         # 沙箱副本：互斥体改名（真 hwmon 在跑时它才拿得到）、LOCALAPPDATA 指向沙箱（pid/hb/log
         # 全落沙箱）、目录复核间隔 1 秒（否则要等 10 分钟才看得到跟随行为）
-        $sand = $hw.Replace('Global\DesktopPage_hwmon', 'Global\DesktopPage_hwmon_SANDBOX')
+        $sand = $hw.Replace('Global\DesktopPage_hwmon', ('Global\DesktopPage_hwmon_SANDBOX' + $PID))
         $sand = $sand.Replace('$env:LOCALAPPDATA', ("'" + $tmp + "'"))
         $sand = $sand.Replace('$resolveEvery = 600', '$resolveEvery = 1')
         $sandFile = Join-Path $tmp 'hwmon_sandbox.ps1'
@@ -1305,11 +1392,16 @@ Test-Case RES-025 '健壮' '天气取数失败要留痕（源挂了不许只剩�
     if ($t -notmatch '\$weatherFailN\+\+') { throw '没有失败计数器（限流与恢复都无从谈起）' }
     if ($t -notmatch 'TotalMinutes\s+-ge\s+\d+') { throw '失败日志没有限流（300s 一轮会刷满日志）' }
     # catch 分支必须真的写日志（只在注释里写不算）
-    $ci = $t.IndexOf('weather: fetch failed')
-    if ($ci -lt 0) { throw '找不到取数失败的日志行' }
-    $cs = $t.LastIndexOf('} catch {', $ci)
+    # 2026-12-03：这里原来直接 IndexOf('weather: fetch failed') —— 而 wxmon.ps1 的**注释**
+    # 也会引用这行日志（本轮就在 Nominatim 熔断那段里引了一次），于是锚点落在注释上，
+    # LastIndexOf('} catch {') 抓到的是上游另一个 catch，chunk 里自然没有计数器，判据自己假红。
+    # 改成：先剥掉整行注释，再锚在**带引号的字符串字面量**上（注释里引用日志名不算代码）。
+    $codeOnly = (($t -split "`r?`n") | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
+    $ci = $codeOnly.IndexOf("'weather: fetch failed")
+    if ($ci -lt 0) { throw '找不到取数失败的日志行（代码里没有这条日志）' }
+    $cs = $codeOnly.LastIndexOf('} catch {', $ci)
     if ($cs -lt 0) { throw '取数失败的日志不在 catch 分支里' }
-    $chunk = $t.Substring($cs, [Math]::Min(1500, $t.Length - $cs))
+    $chunk = $codeOnly.Substring($cs, [Math]::Min(1500, $codeOnly.Length - $cs))
     if ($chunk -notmatch 'weatherFailN\+\+') { throw '取数失败分支里没有计数器自增' }
     if ($chunk -notmatch 'Write-WxLog') { throw '取数失败分支里没有 Write-WxLog（还是静默的）' }
 
@@ -1328,7 +1420,7 @@ Test-Case RES-025 '健壮' '天气取数失败要留痕（源挂了不许只剩�
         $seedJs = "/* generated by wxmon.ps1 */`nwindow.__WX = { ts: 1, city: '广州', temp: 22.2, feels: 22.2, hum: 60, rain: 0, cond: '晴', dress: '长袖衬衫', tmin: 20, tmax: 25, upd: '00:00' };`n"
         [System.IO.File]::WriteAllText((Join-Path $wall 'wx-data.js'), $seedJs)
 
-        $code = $t -replace [regex]::Escape('Global\DesktopPage_wxmon'), 'Global\DesktopPage_wxmon_SBX'
+        $code = $t -replace [regex]::Escape('Global\DesktopPage_wxmon'), ('Global\DesktopPage_wxmon_SBX' + $PID)
         foreach ($h in @('api.open-meteo.com', 'nominatim.openstreetmap.org', 'api.bigdatacloud.net', 'ipwho.is', 'ipinfo.io', 'ip-api.com')) {
             $code = $code -replace [regex]::Escape($h), '127.0.0.1:9'
         }
@@ -1419,7 +1511,7 @@ Test-Case RES-026 '健壮' '采样进程刚起时不许误报「心跳不存在�
         [System.IO.File]::WriteAllText((Join-Path $wall 'index.html'), '<html></html>')
         [System.IO.File]::WriteAllText((Join-Path $wall 'dsh.js'), '//probe')
         if (([regex]::Matches($wx, [regex]::Escape('$loc = Resolve-Loc'))).Count -lt 1) { throw '副本里找不到 Resolve-Loc（无法模拟慢启动）' }
-        $code = $wx -replace [regex]::Escape('Global\DesktopPage_wxmon'), 'Global\DesktopPage_wxmon_HB'
+        $code = $wx -replace [regex]::Escape('Global\DesktopPage_wxmon'), ('Global\DesktopPage_wxmon_HB' + $PID)
         $code = $code.Replace('$loc = Resolve-Loc', 'Start-Sleep -Seconds 25')
         $sbx = Join-Path $tmp 'wxmon.ps1'
         [System.IO.File]::WriteAllText($sbx, $code, (New-Object System.Text.UTF8Encoding($true)))
@@ -1475,3 +1567,1226 @@ Test-Case RES-026 '健壮' '采样进程刚起时不许误报「心跳不存在�
 
     'pid 落盘即写第一份心跳（沙箱里把首次定位卡住 25 秒，8 秒内仍看到心跳）；verify 对「刚起」只记 info、对老进程照旧 FAIL'
 } -Hint '症状：刚重启采样进程那半分钟里跑 verify.ps1，报「wxmon 不健康（心跳文件不存在）—— 自愈也没成功」，而进程其实在正常跑首次定位'
+Test-Case RES-027 '健壮' '常驻日志按「改名」轮转，不原地截空（历史不会在需要它的时候被抹成 0 字节）' medium {
+    # 2026-12-04：dsh-agent.log / agent-watch.log / ensure-all.log 三份一直是
+    # 「超 256KB 就 WriteAllText('')」，而同一套系统里 wheel.log / audit.log / hwmon.log /
+    # wxmon.log / dock-add-host.log 早就都是「改名成 .1」才轮转。实测代价：代理进程从
+    # 11-26 14:31 一直运行到现在（7.5 天），dsh-agent.log 里却只剩 12-03 22:15 起的
+    # 3.8 小时（1269 行 / 97KB）—— 每约 10 小时被静默抹一次，且不留 .1：想问
+    # 「昨晚三点代理为什么重启」，答案已经被它自己删掉了。
+    # 这是 RES-016 那条不变式的姊妹项：轮转只许改名，不许原地截空
+    # （截空一旦与改名脱钩，历史和它唯一的备份就会一起没）。
+    $root = Get-DshRoot
+    $targets = @(
+        @{ File = 'drawer\dsh-agent.ps1';   Sig = 'function Agent-Log'; Fn = 'Agent-Log'; Var = 'agentLog'; Log = 'dsh-agent.log' }
+        @{ File = 'drawer\agent-watch.ps1'; Sig = 'function Watch-Log'; Fn = 'Watch-Log'; Var = 'logFile';  Log = 'agent-watch.log' }
+        @{ File = 'drawer\ensure-all.ps1';  Sig = 'function Log';       Fn = 'Log';       Var = 'logFile';  Log = 'ensure-all.log' }
+    )
+    $bad = @()
+    $blocks = @()
+    foreach ($t in $targets) {
+        $src = Read-Raw (Join-Path $root $t.File)
+        $i = $src.IndexOf($t.Sig)
+        if ($i -lt 0) { $bad += ($t.File + ' 里找不到 ' + $t.Sig); continue }
+        $j = $src.IndexOf("`n}", $i); if ($j -lt 0) { $j = $src.Length }
+        $body = if ($j -lt 0) { $src.Substring($i) } else { $src.Substring($i, $j - $i + 2) }
+        # 只判代码：注释里会引用旧写法（本轮注释就写了「不改名就截空」），不剥会自己判自己。
+        $code = (($body -split "`r?`n") | Where-Object { $_.TrimStart() -notmatch '^#' }) -join "`n"
+        $v = [regex]::Escape('$' + $t.Var)
+        if ($code -match ('WriteAllText\(' + $v + ",\s*''\)")) { $bad += ($t.Log + ' 还在原地截空（WriteAllText 空串 = 历史凭空消失，且没有 .1）') }
+        if ($code -notmatch ('Move-Item[^\r\n]*' + $v + "[^\r\n]*\.1'")) { $bad += ($t.Log + ' 没有把文件改名成 .1（缺 Move-Item … .1）') }
+        if ($code -notmatch 'Move-Item[^\r\n]*-Force') { $bad += ($t.Log + ' 的改名没带 -Force（.1 已存在时改名会失败）') }
+        if ($code -notmatch 'Move-Item[^\r\n]*-ErrorAction\s+Stop') { $bad += ($t.Log + ' 的改名没带 -ErrorAction Stop（脚本里 $ErrorActionPreference 是 SilentlyContinue，失败会被当成成功）') }
+        $blocks += @{ T = $t; Body = $body }
+    }
+    if ($bad.Count -gt 0) { throw ($bad -join '；') }
+
+    # 活体（函数级）：整段取出 Log 函数在临时目录里跑，不碰真实日志。
+    # A 段 300KB 老日志 + 写一条 → 老内容进 .1、新文件只留新这一行；
+    # B 段 占住 .1（只读共享句柄）→ 改名必失败 → 历史必须原样留着（不许截空）；
+    # C 段 放开句柄再写 → 必须当场轮转（说明失败后会重试，不是永久哑火）。
+    $big = 'y' * 300000
+    $enc = New-Object System.Text.UTF8Encoding($false)
+    $rows = @()
+    foreach ($b in $blocks) {
+        $tmp = Join-Path $env:TEMP ('dsh_logrot_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        [void](New-Item -ItemType Directory -Path $tmp -Force)
+        try {
+            $r = & {
+                param($fnSrc, $dir, $varName, $fnName, $bigText, $encObj)
+                $logPath = Join-Path $dir 'probe.log'
+                [System.IO.File]::WriteAllText($logPath, $bigText, $encObj)
+                Set-Variable -Name $varName -Value $logPath
+                . ([scriptblock]::Create($fnSrc))
+                & $fnName 'PROBE-A'
+                $after = (Get-Item -LiteralPath $logPath).Length
+                $bak = $logPath + '.1'
+                $bakSize = 0; if (Test-Path -LiteralPath $bak) { $bakSize = (Get-Item -LiteralPath $bak).Length }
+                $hasNew = ([System.IO.File]::ReadAllText($logPath, $encObj)).Contains('PROBE-A')
+
+                [System.IO.File]::WriteAllText($logPath, $bigText, $encObj)
+                $lock = [System.IO.File]::Open($bak, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+                try { & $fnName 'PROBE-B' } catch { }
+                $kept = (Get-Item -LiteralPath $logPath).Length
+                $lock.Dispose()
+
+                & $fnName 'PROBE-C'
+                $bak3 = (Get-Item -LiteralPath $bak).Length
+                [pscustomobject]@{ After = $after; Bak = $bakSize; HasNew = $hasNew; Kept = $kept; Bak3 = $bak3 }
+            } $b.Body $tmp $b.T.Var $b.T.Fn $big $enc
+        } finally {
+            try { [System.IO.Directory]::Delete($tmp, $true) } catch { }
+        }
+        if ($r.After -gt 4000) { throw ($b.T.Log + ' 轮转后主文件还有 ' + $r.After + ' 字节（老内容没被搬走，只是又追加了一遍）') }
+        if ($r.Bak -lt 299000) { throw ($b.T.Log + ' 轮转后 .1 只有 ' + $r.Bak + ' 字节（300KB 历史没进备份）') }
+        if (-not $r.HasNew) { throw ($b.T.Log + ' 轮转后主文件里找不到刚写的那一行') }
+        if ($r.Kept -lt 299000) { throw ($b.T.Log + ' 改名失败时历史被截空了（' + $r.Kept + ' 字节，应为 30 万级）—— 又是「历史与备份一起丢」') }
+        if ($r.Bak3 -lt 299000) { throw ($b.T.Log + ' 放开句柄后再写一条仍没轮转（.1 = ' + $r.Bak3 + ' 字节）—— 失败后不会重试') }
+        $rows += ($b.T.Log + ' ok')
+    }
+    ('三份日志都是「改名成 .1」；活体三形态（轮转 / 改名失败保历史 / 放开后重试）全过：' + ($rows -join '、'))
+} -Hint '症状：想知道昨晚代理为什么反复重启，翻 dsh-agent.log 却只有最近几小时（进程明明已经跑了几天）—— 它超 256KB 时是原地清空，顺手把历史抹掉且不留 .1'
+Test-Case RES-028 '健壮' '采样进程刚起时不许把「上一辈子」的心跳当成卡死（心跳比进程还老 = 放过）' medium {
+    # 2026-12-05 12:21 实测：机器 12:20:09 开机，start-all 12:21:03 拉起 hwmon（pid 9296），
+    # 2 分钟巡检 12:21:07 读到的 hwmon.hb 还是上一次开机留下的（age 42850s），复核 2.1 秒没等到
+    # 刷新就把这个刚起 4 秒的正常进程杀了重拉 —— hwmon.log 里 08 秒内连着两条 start，而它其实
+    # 只是第一轮采样还没跑完（Get-CimInstance + CPU 计数器 + nvidia-smi，冷启动 3~10 秒）。
+    # 两处补：①hwmon 启动即写一次心跳（与 wxmon 的 Write-WxHb 同构）—— 冷启动窗口里巡检能看见
+    # 「pid 在 = 心跳至少有一份」；②巡检段多一条**可证伪**的判据：心跳比进程本身活得还久，
+    # 那份心跳就必然不是它写的（上一个实例 / 上一次开机留下的），此时不许判卡死。
+    $root = Get-DshRoot
+    $hw  = Read-Raw (Join-Path $root 'drawer\hwmon.ps1')
+    $ens = Read-Raw (Join-Path $root 'drawer\ensure-all.ps1')
+
+    # ---- 静态：hwmon 必须在第一轮采样之前先写心跳，且心跳仍是 tmp + 原子覆盖 ----
+    $defIx = $hw.IndexOf('function Write-HwHb')
+    $sampleIx = $hw.IndexOf('$proc = Get-CimInstance Win32_Processor')
+    if ($defIx -lt 0) { throw 'hwmon.ps1 没有 Write-HwHb（心跳还散在循环里，第一轮采样之前写不出来）' }
+    if ($sampleIx -lt 0) { throw 'hwmon.ps1 找不到第一轮采样的锚点（$proc = Get-CimInstance Win32_Processor）' }
+    $callIx = $hw.IndexOf('Write-HwHb', $defIx + 10)
+    if ($callIx -lt 0 -or $callIx -gt $sampleIx) { throw 'hwmon.ps1 没有在第一轮采样之前先写一次心跳（冷启动 3~10 秒里巡检读到的是上一次开机那份，会把它杀了重拉）' }
+    if (([regex]::Matches($hw, "WriteAllText\(\`$hbFile \+ '\.tmp'")).Count -ne 1) { throw 'hwmon 的心跳写入不止一处（应该只有 Write-HwHb 一份，散在别处就会有人漏掉原子覆盖）' }
+    if ($hw -notmatch "Move-Item -LiteralPath \(\`$hbFile \+ '\.tmp'\)") { throw 'hwmon 的心跳没有原子覆盖（Move-Item -Force）' }
+
+    # ---- 静态：巡检段的「心跳比进程还老」宽限，且不许把杀路径关掉 ----
+    $s = $ens.IndexOf('# 3b) 采样进程')
+    $e = $ens.IndexOf('# 4) 启动队列')
+    if ($s -lt 0 -or $e -le $s) { throw 'ensure-all 里找不到「3b) 采样进程」段' }
+    $seg = $ens.Substring($s, $e - $s)
+    foreach ($needle in @('$spPidAge', '$spFromPrev', 'just started', 'predates it')) {
+        if ($seg -notmatch [regex]::Escape($needle)) { throw ('采样段没有「心跳比进程还老 → 放过」这条判据（缺 ' + $needle + '）') }
+    }
+    if ($seg -notmatch '\$spPidAge\s*-lt\s*300') { throw '「刚起」宽限不是 300 秒口径（与 verify.ps1 的「刚起 300 秒内只记 info」必须一致）' }
+    if ($seg -notmatch '\$spAge\s*-gt\s*\$spPidAge') { throw '采样段没有把「心跳比进程还老」当成判据（只按 pid 年龄放过会把真卡死也放过）' }
+    if ($seg.IndexOf('$spFromPrev') -gt $seg.IndexOf('taskkill.exe /PID $spPid')) { throw '宽限写在杀之后（等于没写）' }
+    if ($seg -notmatch 'taskkill\.exe /PID \$spPid') { throw '加了宽限却把定点杀删了（真卡死时没人管）' }
+
+    # ---- 活体一：hwmon 第一轮被卡住 6 秒，启动心跳仍必须在 3.5 秒内出现 ----
+    $tmp = Join-Path $env:TEMP ('dsh_hwhb_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    [void](New-Item -ItemType Directory -Path $tmp -Force)
+    $child = $null
+    $helper = $null
+    try {
+        [void](New-Item -ItemType Directory -Path (Join-Path $tmp 'DesktopPage') -Force)
+        $tag = [guid]::NewGuid().ToString('N').Substring(0, 6)
+        $src = [IO.File]::ReadAllText((Join-Path $root 'drawer\hwmon.ps1'), [Text.Encoding]::UTF8)
+        $src2 = $src.Replace("'Global\DesktopPage_hwmon'", ("'Global\DesktopPage_hwmon_sbx" + $tag + "'"))
+        if ($src2 -eq $src) { throw 'hwmon.ps1 的互斥体名变了，沙箱副本没改成独立互斥体（会与真进程抢锁直接 exit 0）' }
+        $anchor = '    $proc = Get-CimInstance Win32_Processor'
+        if ($src2.IndexOf($anchor) -lt 0) { throw 'hwmon.ps1 第一轮采样的锚点变了' }
+        $src3 = $src2.Replace($anchor, ('    Start-Sleep -Seconds 6' + [char]13 + [char]10 + $anchor))
+        $proxy = Join-Path $tmp 'hwmon.ps1'
+        [IO.File]::WriteAllText($proxy, $src3, (New-Object Text.UTF8Encoding($true)))
+
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $psi.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + $proxy + '"'
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        [void]$psi.EnvironmentVariables.Remove('LOCALAPPDATA')
+        $psi.EnvironmentVariables['LOCALAPPDATA'] = $tmp
+        $child = [System.Diagnostics.Process]::Start($psi)
+
+        $hb = Join-Path $tmp 'DesktopPage\hwmon.hb'
+        $t0 = Get-Date
+        $found = $false
+        for ($i = 0; $i -lt 12; $i++) {
+            Start-Sleep -Milliseconds 300
+            if (Test-Path $hb) { $found = $true; break }
+        }
+        $elapsed = [math]::Round(((Get-Date) - $t0).TotalSeconds, 1)
+        if (-not $found) { throw ('hwmon 起 3.5 秒还没有心跳（第一轮被卡住 6 秒时进度巡检会把它当卡死杀掉）：elapsed=' + $elapsed + 's') }
+        if ($elapsed -gt 3.5) { throw ('hwmon 的启动心跳来得太晚：' + $elapsed + 's（应远早于第一轮采样跑完）') }
+        $dataWritten = @(Get-ChildItem -Path $tmp -Recurse -Filter 'hw-data.js' -ErrorAction SilentlyContinue).Count
+        if ($dataWritten -ne 0) { throw '沙箱里居然写出了 hw-data.js（说明第一轮没有被卡住，这条活体验的不是启动心跳）' }
+
+        # ---- 活体二：巡检面对「刚起的进程 + 上一次开机留下的心跳」必须放过 ----
+        $calls = Join-Path $tmp 'calls.txt'
+        [IO.File]::WriteAllText((Join-Path $tmp 'wxmon.ps1'), '# stub')
+        [IO.File]::WriteAllText((Join-Path $tmp 'hwmon.ps1'), '# stub')
+        $hpsi = New-Object System.Diagnostics.ProcessStartInfo
+        $hpsi.FileName = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $hpsi.Arguments = '-NoProfile -Command "Start-Sleep 30"'
+        $hpsi.UseShellExecute = $false
+        $hpsi.CreateNoWindow = $true
+        $helper = [System.Diagnostics.Process]::Start($hpsi)
+        Start-Sleep -Milliseconds 600
+
+        $wxHb = Join-Path $tmp 'wxmon.hb'
+        $wxPf = Join-Path $tmp 'wxmon.pid'
+        [IO.File]::WriteAllText($wxHb, 'ts=1')
+        [IO.File]::WriteAllText((Join-Path $tmp 'hwmon.hb'), 'ts=1')
+        [IO.File]::WriteAllText($wxPf, "$($helper.Id)")
+        [IO.File]::WriteAllText((Join-Path $tmp 'hwmon.pid'), "$($helper.Id)")
+        (Get-Item -LiteralPath $wxHb).LastWriteTime = (Get-Date).AddSeconds(-2000)
+        (Get-Item -LiteralPath (Join-Path $tmp 'hwmon.hb')).LastWriteTime = (Get-Date).AddSeconds(-2)
+
+        $head = @'
+$appDir = '__SAND__'
+$fakePid = __FAKE__
+$ErrorActionPreference = 'SilentlyContinue'
+function Log([string]$m) { [IO.File]::AppendAllText('__OUT__', 'log:' + $m + "`n") }
+function ReadPid([string]$p) { if (Test-Path -LiteralPath $p) { return $fakePid } return 0 }
+function ProcAlive([int]$q) { return ($q -eq $fakePid) }
+function StartHidden([string]$exe, [string[]]$argv) { [IO.File]::AppendAllText('__OUT__', 'start' + "`n") }
+function Get-ResumeAgeSec { return -1 }   # RES-029 的唤醒档：未知 = -1，这条用例验的是「刚起」那一档
+'@ -replace '__SAND__', $tmp -replace '__OUT__', $calls -replace '__FAKE__', "$($helper.Id)"
+        $runner = [scriptblock]::Create($head + [char]10 + $seg)
+        [IO.File]::WriteAllText($calls, '')
+        & $runner
+        $c1 = [IO.File]::ReadAllText($calls)
+        if ($c1 -notmatch 'just started') { throw ('巡检没有认出「心跳比这个进程还老」（刚起的进程被当成卡死）：' + $c1) }
+        if ($c1 -match '(?m)^start$') { throw ('刚起的采样进程被重拉了（真机上就是每开机一次白杀一次）：' + $c1) }
+        if ($c1 -match 'hung') { throw ('刚起的采样进程被判成卡死：' + $c1) }
+    } finally {
+        if ($child -and -not $child.HasExited) { try { & taskkill.exe /PID $child.Id /T /F 2>&1 | Out-Null } catch { } }
+        if ($helper -and -not $helper.HasExited) { try { & taskkill.exe /PID $helper.Id /T /F 2>&1 | Out-Null } catch { } }
+        Start-Sleep -Milliseconds 400
+        try { [System.IO.Directory]::Delete($tmp, $true) } catch { }
+    }
+
+    'hwmon 启动即写心跳（第一轮被卡 6 秒时 0.6 秒就有心跳）+ 巡检对「心跳比进程还老」不再判卡死；杀路径与 300 秒口径都在（静态 + 两形态活体）'
+} -Hint '症状：每次开机/重启后 hwmon.log 里连着两条 start（第一条刚起来 4 秒就被巡检杀了）；看 ensure-all.log 有一行「hwmon hung (no heartbeat 42850s)」，而那个心跳是上一次开机留下的'
+Test-Case RES-029 '健壮' '睡眠唤醒后不许白杀采样进程、自检也不许因此假红（心跳比「距上次唤醒」还老 = 放过）' medium {
+    # 2026-12-07 实测：机器 13:27:36 从睡眠恢复（Power-Troubleshooter Id=1），13:27:45 巡检就把 wxmon 杀了 ——
+    # ensure-all.log 落「wxmon hung (no heartbeat 54746s), killed pid=13844, restarted」，54746 秒正是这一觉
+    # 的长度（心跳停在睡前那一轮），而进程完全正常：唤醒后 5 秒它就进下一轮，那一轮要先把系统定位 + 两家
+    # 反查 + 天气跑完（本机全失手 40 秒以上）。同一时刻人跑 verify.ps1 也是假红 —— 它的第一档宽限看
+    # LastBootUpTime（只记开机、不记唤醒），那时开机时长 59471 秒，早过了 900 秒。
+    # 本轮两处补：①巡检段加「唤醒」这一档 —— 心跳的年龄比「距上次唤醒」还大 ⇒ 它必然写在机器醒来之前；
+    # ②verify.ps1 的宽限改用「清醒时长」= min(开机时长, 距上次唤醒)。与 RES-028 同族（都是「心跳的老
+    # 不能用来说明进程现在不动」），但那一条只管开机、管不到睡眠唤醒。
+    $root = Get-DshRoot
+    $ens = Read-Raw (Join-Path $root 'drawer\ensure-all.ps1')
+    $ver = Read-Raw (Join-Path $root 'verify.ps1')
+
+    # ---- 静态：巡检段必须能算出「唤醒年龄」，且判据是「心跳比唤醒还老」 ----
+    if ($ens.IndexOf('function Get-ResumeAgeSec') -lt 0) { throw 'ensure-all 没有 Get-ResumeAgeSec（只看 LastBootUpTime 的话，睡眠唤醒后永远算「早该杀了」）' }
+    if ($ens -notmatch "Power-Troubleshooter'; Id = 1") { throw 'Get-ResumeAgeSec 没读睡眠唤醒事件（Power-Troubleshooter Id=1）' }
+    if ($ens -notmatch "Kernel-Power'; Id = 107") { throw 'Get-ResumeAgeSec 没读恢复事件（Kernel-Power Id=107）' }
+    $s = $ens.IndexOf('# 3b) 采样进程')
+    $e = $ens.IndexOf('# 4) 启动队列')
+    if ($s -lt 0 -or $e -le $s) { throw 'ensure-all 里找不到「3b) 采样进程」段' }
+    $seg = $ens.Substring($s, $e - $s)
+    foreach ($needle in @('$spWakeAge', '$spWoke', 'predates the wake')) {
+        if ($seg -notmatch [regex]::Escape($needle)) { throw ('采样段没有「唤醒」这一档（缺 ' + $needle + '）') }
+    }
+    if ($seg -notmatch '\$spWakeAge\s*-lt\s*600') { throw '唤醒宽限不是 600 秒口径（唤醒后 5 秒就进下一轮，600 秒是它的余量；改太小会白杀、改太大真卡死没人管）' }
+    if ($seg -notmatch '\$spAge\s*-gt\s*\$spWakeAge') { throw '采样段没有把「心跳比唤醒还老」当判据（只按唤醒年龄放过，会把唤醒后真卡死的进程也放过）' }
+    if ($seg.IndexOf('$spWoke') -gt $seg.IndexOf('taskkill.exe /PID $spPid')) { throw '唤醒宽限写在杀之后（等于没写）' }
+    if ($seg -notmatch 'taskkill\.exe /PID \$spPid') { throw '加了唤醒宽限却把定点杀删了（真卡死时没人管）' }
+
+    # ---- 静态：verify.ps1 的宽限必须用「清醒时长」，而不是「开机多久」 ----
+    if ($ver.IndexOf('$awakeAge') -lt 0) { throw 'verify.ps1 没有 $awakeAge（宽限还在按 LastBootUpTime 算，睡眠唤醒后必假红）' }
+    if ($ver -notmatch "Power-Troubleshooter") { throw 'verify.ps1 没读睡眠唤醒事件（唤醒后清醒时长仍按开机算）' }
+    if ($ver -notmatch '\$wakeAge\s*-lt\s*\$awakeAge') { throw 'verify.ps1 没把「清醒时长」取成 min(开机时长, 距上次唤醒)' }
+    if ($ver -notmatch '\$awakeAge\s*-ge\s*0\s*-and\s*\$awakeAge\s*-le\s*900') { throw 'verify.ps1 的宽限分支没用 $awakeAge（或阈值不是 900 秒）' }
+    if ($ver -notmatch '\$staleAge\s*-gt\s*\$awakeAge') { throw 'verify.ps1 的唤醒宽限少了可证伪的那一半（只看「清醒不足 900 秒」会把「心跳文件根本不存在」也遮掉，RES-026 咬的就是那种）' }
+    if ($ver -notmatch '\$noEvidence') { throw 'verify.ps1 没有「心跳与数据都没有」的单独一档（刚装 / 刚开机与「唤醒后真卡死」被混成同一档）' }
+
+    # ---- 活体：巡检段对着「心跳 20000s 前 + 机器刚醒 30 秒」必须放过，且这条宽限有边界 ----
+    $tmp = Join-Path $env:TEMP ('dsh_wake_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    [void](New-Item -ItemType Directory -Path $tmp -Force)
+    $helper = $null
+    try {
+        [IO.File]::WriteAllText((Join-Path $tmp 'wxmon.ps1'), '# stub')
+        [IO.File]::WriteAllText((Join-Path $tmp 'hwmon.ps1'), '# stub')
+        $hpsi = New-Object System.Diagnostics.ProcessStartInfo
+        $hpsi.FileName = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $hpsi.Arguments = '-NoProfile -Command "Start-Sleep 60"'
+        $hpsi.UseShellExecute = $false
+        $hpsi.CreateNoWindow = $true
+        $helper = [System.Diagnostics.Process]::Start($hpsi)
+        Start-Sleep -Milliseconds 600
+
+        $headRaw = @'
+$appDir = '__SAND__'
+$fakePid = __FAKE__
+$ErrorActionPreference = 'SilentlyContinue'
+function Log([string]$m) { [IO.File]::AppendAllText('__OUT__', 'log:' + $m + "`n") }
+function ReadPid([string]$p) { if (Test-Path -LiteralPath $p) { return $fakePid } return 0 }
+function ProcAlive([int]$q) { return ($q -eq $fakePid) }
+function StartHidden([string]$exe, [string[]]$argv) { [IO.File]::AppendAllText('__OUT__', 'start' + "`n") }
+function Get-ResumeAgeSec { return __WAKE__ }
+'@
+        $runs = @(
+            @{ tag = 'woke';  wake = 30;   out = (Join-Path $tmp 'calls_woke.txt') },
+            @{ tag = 'stale'; wake = 5000; out = (Join-Path $tmp 'calls_stale.txt') }
+        )
+        foreach ($r in $runs) {
+            foreach ($nm in @('wxmon', 'hwmon')) {
+                [IO.File]::WriteAllText((Join-Path $tmp ($nm + '.hb')), 'ts=1')
+                [IO.File]::WriteAllText((Join-Path $tmp ($nm + '.pid')), "$($helper.Id)")
+                (Get-Item -LiteralPath (Join-Path $tmp ($nm + '.hb'))).LastWriteTime = (Get-Date).AddSeconds(-20000)
+            }
+            $head = $headRaw.Replace('__SAND__', $tmp).Replace('__FAKE__', "$($helper.Id)").Replace('__WAKE__', "$($r.wake)").Replace('__OUT__', $r.out)
+            [IO.File]::WriteAllText($r.out, '')
+            $sb = [scriptblock]::Create($head.Replace('__SAND__', $tmp) + [char]10 + $seg)
+            & $sb
+        }
+        $woke = [IO.File]::ReadAllText($runs[0].out)
+        $stale = [IO.File]::ReadAllText($runs[1].out)
+        if ($woke -notmatch 'predates the wake') { throw ('机器刚醒 30 秒时巡检没认出「心跳写在醒来之前」（真机上就是每次唤醒白杀一次 wxmon）：' + $woke) }
+        if ($woke -match '(?m)^start$') { throw ('唤醒后正常采样进程被重拉了：' + $woke) }
+        if ($woke -match 'hung') { throw ('唤醒后正常采样进程被判成卡死：' + $woke) }
+        if ($stale -match 'predates the wake') { throw ('唤醒宽限没有边界：距上次唤醒 5000 秒了还在放过（真卡死就没人管了）：' + $stale) }
+    } finally {
+        if ($helper -and -not $helper.HasExited) { try { & taskkill.exe /PID $helper.Id /T /F 2>&1 | Out-Null } catch { } }
+        Start-Sleep -Milliseconds 300
+        try { [System.IO.Directory]::Delete($tmp, $true) } catch { }
+    }
+
+    '巡检对「心跳写在醒来之前」放过且零重拉、这条宽限有 600 秒边界；verify.ps1 的宽限改用「清醒时长」（静态 + 两形态活体）'
+} -Hint '症状：每次睡眠唤醒后 ensure-all.log 有一行「wxmon hung (no heartbeat 5xxxxs), killed …」，面板空窗几十秒；紧接着跑 verify.ps1 还报「自愈也没成功」。两个数字（54746s 心跳 / 59471s 开机）都是「睡了多久」，不是「卡了多久」'
+Test-Case RES-030 '健壮' '睡眠唤醒后不许白杀代理（计数器也不许带过睡眠）' medium {
+    # 2026-12-10：整条自愈链里最后一个「唤醒后还会白杀组件」的地方是看门狗 ——
+    # ensure-all 的采样段（2026-12-07）有唤醒档、verify.ps1 同一时刻改成看「清醒时长」，
+    # 而唯一会 taskkill 代理的是 agent-watch.ps1，它 5 秒一轮、连输两次就杀：
+    # ①唤醒后第一轮检查常常早于代理进程被调度（代理心跳 250ms 一刷，也得先拿到 CPU），
+    #   于是读到的是睡前那份心跳（本轮真机 22.3 小时前，wxmon 记 wake gap 80217s）；
+    # ②更硬的一条：$fails 是跨轮次的计数器 —— 机器在 fails=1 那一刻睡下去，醒来第一轮
+    #   就是 fails=2，当场杀，中间没有任何复核。与 wxmon 2026-12-09 修掉的「只看得见
+    #   等待期、看不见开工期」同型，这次盲区在「计数器」上。
+    $root = Get-DshRoot
+    $watchRaw = Read-Raw (Join-Path $root 'drawer\agent-watch.ps1')
+    $watch = (($watchRaw -split "`r?`n") | Where-Object { $_.TrimStart() -notlike '#*' }) -join "`n"
+
+    if ($watch.IndexOf('function Get-AwakeAgeSec {') -lt 0) { throw '看门狗没有 Get-AwakeAgeSec（只看心跳新不新鲜，睡眠唤醒后第一轮必然判死）' }
+    if ($watch -notmatch "Power-Troubleshooter'; Id = 1") { throw 'Get-AwakeAgeSec 没读睡眠唤醒事件（Power-Troubleshooter Id=1）' }
+    if ($watch -notmatch "Kernel-Power'; Id = 107") { throw 'Get-AwakeAgeSec 没读恢复事件（Kernel-Power Id=107）' }
+    if ($watch -notmatch '(?m)^\$script:wakeGraceSec\s*=\s*60\s*$') { throw '唤醒宽限不是 60 秒口径（看门狗 5 秒一轮、60 秒=12 轮；改太小照样白杀，改太大真卡死没人管）' }
+    if ($watch -notmatch '(?m)^\$script:sleepGapSec\s*=\s*120\s*$') { throw '没有 120 秒的跨睡眠判据（正常一轮是 1 秒）' }
+    if ($watch -notmatch 'predates the wake') { throw '唤醒宽限没有留痕（放过时不写一行，事后无从判断这一轮为什么没杀）' }
+    if ($watch -notmatch 'counters reset') { throw '跨睡眠时没有重置计数器的留痕（与 wxmon 的 wake gap / round span 同一个用途）' }
+    $iSleep = $watch.IndexOf('counters reset')
+    $iReset = $watch.LastIndexOf('$fails = 0', $iSleep)
+    if ($iReset -lt 0 -or ($iSleep - $iReset) -gt 400) { throw '跨睡眠分支没有把 $fails 归零（睡前 fails=1，醒来第一轮就是 fails=2 当场杀）' }
+    if ($watch -notmatch '\$hbAge\s*-gt\s*\$awakeAge') { throw '唤醒宽限少了可证伪的那一半（心跳文件时间戳必须早于醒来那一刻，否则醒来后真卡死也被放过）' }
+    if ($watch.IndexOf('predates the wake') -gt $watch.IndexOf('taskkill.exe /PID $pid2')) { throw '唤醒宽限写在杀之后（等于没写）' }
+    if ($watch -notmatch 'taskkill\.exe /PID \$pid2') { throw '加了唤醒宽限却把定点杀删了（真卡死时没人管）' }
+
+    # ---- 活体三形态：全部在沙箱里跑整脚本，真代理 / 真看门狗都不碰 ----
+    # woke  = 刚醒 30 秒 + 心跳 20000 秒前（= 睡前那份）→ 必须放过、零杀
+    # awake = 醒着 5000 秒 + 同样陈旧的心跳   → 宽限必须失效、照旧杀（真卡死有人管）
+    # slept = 醒着 5000 秒，但每一轮都跨过「睡眠」（把 120 秒边界当成 0）→ 计数器归零、零杀
+    $tmp = Join-Path $env:TEMP ('dsh_watch_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    [void](New-Item -ItemType Directory -Path $tmp -Force)
+    $sbxPort = 17491
+    $pwshExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $dummy = $null
+    $procs = @()
+    try {
+        $startDummy = {
+            $dsi = New-Object System.Diagnostics.ProcessStartInfo
+            $dsi.FileName = $pwshExe
+            $dsi.Arguments = '-NoProfile -Command "Start-Sleep 180"'
+            $dsi.UseShellExecute = $false
+            $dsi.CreateNoWindow = $true
+            return [System.Diagnostics.Process]::Start($dsi)
+        }
+        $dummy = & $startDummy
+        Start-Sleep -Milliseconds 500
+
+        # 看门狗「重拉」时跑的 stub 代理：写 pid + 心跳，并真的监听端口（否则 45 秒等待循环会把用例拖死）
+        $stub = @'
+$hb = '__SAND__\dsh-agent.hb'
+$pf = '__SAND__\dsh-agent.pid'
+[IO.File]::WriteAllText($pf, [string]$PID)
+$l = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, __PORT__)
+try { $l.Start() } catch { }
+$t0 = Get-Date
+while (((Get-Date) - $t0).TotalSeconds -lt 25) {
+    try { [IO.File]::WriteAllText($hb, '1') } catch { }
+    Start-Sleep -Milliseconds 300
+}
+'@
+        $stubTxt = $stub.Replace('__SAND__', $tmp).Replace('__PORT__', "$sbxPort")
+        [IO.File]::WriteAllText((Join-Path $tmp 'dsh-agent.ps1'), $stubTxt, (New-Object System.Text.UTF8Encoding($true)))
+
+        $runs = @(
+            @{ tag = 'woke';  wake = '30';   gap = '120' },
+            @{ tag = 'awake'; wake = '5000'; gap = '120' },
+            @{ tag = 'slept'; wake = '5000'; gap = '0'   }
+        )
+        foreach ($r in $runs) {
+            # 每形态都从干净沙箱开始：只清自己有过的几个文件（别动 stub dsh-agent.ps1）
+            foreach ($fn in @('agent-watch.log', 'agent-watch.pid', 'dsh-agent.pid', 'dsh-agent.hb')) {
+                $fp = Join-Path $tmp $fn
+                try { if (Test-Path -LiteralPath $fp) { [IO.File]::Delete($fp) } } catch { }
+            }
+            $hbPath = Join-Path $tmp 'dsh-agent.hb'
+            $pfPath = Join-Path $tmp 'dsh-agent.pid'
+            [IO.File]::WriteAllText($hbPath, '1')
+            (Get-Item -LiteralPath $hbPath).LastWriteTime = (Get-Date).AddSeconds(-20000)
+            [IO.File]::WriteAllText($pfPath, "$($dummy.Id)")
+
+            # 沙箱看门狗 = 真源码，只改四处：落盘目录 / 互斥体名 / 跨睡眠边界 / 唤醒年龄（不读事件日志，按形态注入）
+            $wv = $watchRaw.Replace('Join-Path $env:LOCALAPPDATA ''DesktopPage''', ('''' + $tmp + ''''))
+            $wv = $wv.Replace('Global\DesktopPage_agentwatch', ('Global\DesktopPage_agentwatch_SBX' + $PID))
+            $wv = $wv.Replace('$script:sleepGapSec = 120', ('$script:sleepGapSec = ' + $r.gap))
+            $wv = $wv.Replace('    $now = Get-Date', '    return [int]$env:DSH_FAKE_WAKE')
+            $wpath = Join-Path $tmp ('watch_' + $r.tag + '.ps1')
+            [IO.File]::WriteAllText($wpath, $wv, (New-Object System.Text.UTF8Encoding($true)))
+
+            $wpsi = New-Object System.Diagnostics.ProcessStartInfo
+            $wpsi.FileName = $pwshExe
+            $wpsi.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + $wpath + '" -IntervalSec 1 -MaxHbAgeSec 45 -Port ' + $sbxPort
+            $wpsi.UseShellExecute = $false
+            $wpsi.CreateNoWindow = $true
+            $wpsi.EnvironmentVariables['DSH_FAKE_WAKE'] = $r.wake
+            $wp = [System.Diagnostics.Process]::Start($wpsi)
+            $procs += $wp
+            Start-Sleep -Seconds 5
+            try { & taskkill.exe /PID $wp.Id /T /F 2>&1 | Out-Null } catch { }
+            Start-Sleep -Milliseconds 400
+
+            $logTxt = ''
+            $logPath = Join-Path $tmp 'agent-watch.log'
+            if (Test-Path -LiteralPath $logPath) { $logTxt = [IO.File]::ReadAllText($logPath) }
+            $killed = ($logTxt -match 'watch: kill pid=')
+
+            if ($r.tag -eq 'woke') {
+                if ($logTxt -notmatch 'predates the wake') { throw ('刚醒 30 秒、心跳是睡前那份时，看门狗没认出「时间线断了」（真机表现就是每次唤醒白杀一次代理）：' + $logTxt) }
+                if ($killed) { throw ('唤醒后把正常代理杀了：' + $logTxt) }
+            }
+            if ($r.tag -eq 'awake') {
+                if (-not $killed) { throw ('醒着 5000 秒、心跳照样陈旧时没杀（唤醒宽限失了边界，真卡死就没人管了）：' + $logTxt) }
+            }
+            if ($r.tag -eq 'slept') {
+                if ($logTxt -notmatch 'counters reset') { throw ('跨睡眠没有重置计数器（睡前 fails=1 会带过时间线）：' + $logTxt) }
+                if ($killed) { throw ('计数器没归零：跨过睡眠后照样连输两次把代理杀了：' + $logTxt) }
+            }
+
+            # 清掉这一形态可能被拉起的 stub（它占着端口、还会一直刷心跳，会污染下一形态）
+            $vp = 0
+            try { if (Test-Path -LiteralPath $pfPath) { $vp = [int](("" + [IO.File]::ReadAllText($pfPath)).Trim()) } } catch { }
+            if ($vp -gt 0 -and $vp -ne $dummy.Id) { try { & taskkill.exe /PID $vp /T /F 2>&1 | Out-Null } catch { } }
+            Start-Sleep -Milliseconds 400
+
+            if ($dummy.HasExited) {
+                # awake 形态会真杀 dummy —— 后一形态需要它重新活着
+                $dummy = & $startDummy
+                Start-Sleep -Milliseconds 500
+            }
+        }
+    } finally {
+        foreach ($p in $procs) { if ($p -and -not $p.HasExited) { try { & taskkill.exe /PID $p.Id /T /F 2>&1 | Out-Null } catch { } } }
+        if ($dummy -and -not $dummy.HasExited) { try { & taskkill.exe /PID $dummy.Id /T /F 2>&1 | Out-Null } catch { } }
+        try {
+            $pf2 = Join-Path $tmp 'dsh-agent.pid'
+            if (Test-Path -LiteralPath $pf2) {
+                $vp2 = [int](("" + [IO.File]::ReadAllText($pf2)).Trim())
+                if ($vp2 -gt 0) { & taskkill.exe /PID $vp2 /T /F 2>&1 | Out-Null }
+            }
+        } catch { }
+        Start-Sleep -Milliseconds 300
+        try { [System.IO.Directory]::Delete($tmp, $true) } catch { }
+    }
+
+    '唤醒后心跳比醒来还老 → 放过且零杀；醒着 5000 秒 → 宽限失效照旧杀；跨睡眠的那一轮 → $fails 归零、不带过时间线（静态 + 沙箱三形态）'
+} -Hint '症状：每次睡眠唤醒后 agent-watch.log 里有 watch: kill pid=… + restart，而代理只是心跳被冻在睡前；或睡前刚读到一次 port=False（fails=1），醒来第一轮直接连输两次'
+
+Test-Case RES-031 '健壮' '睡眠唤醒后不许白杀滚轮桥与游戏守卫（巡检里最后两处杀进程）' medium {
+    # 2026-12-11：唤醒档此前只加在采样段（12-07）与看门狗（12-10），而 ensure-all 里还剩两处
+    # 「心跳老了就杀」没有任何唤醒判据 —— 1b 滚轮桥（beat >180s → taskkill 桥）与守卫段
+    # （guard-heartbeat >60s → 杀 SessionGuard 重拉）。机器睡多久这两份 beat 就停多久，唤醒后
+    # 读到的必然是睡前那份，日志却写成「hung」/「heartbeat stale」，其实是机器一直在睡。
+    # 而且 2026-12-08 起「DesktopPage Ensure」带 StartWhenAvailable：睡过去的轮次会在唤醒那一刻
+    # 立刻补跑，正好落在「所有 beat 都还是睡前那份」的窗口里（12-07 13:27:45 采样段就这么白杀过一次）。
+    $root = Get-DshRoot
+    $ensRaw = Read-Raw (Join-Path $root 'drawer\ensure-all.ps1')
+    $ens = (($ensRaw -split "`r?`n") | Where-Object { $_.TrimStart() -notlike '#*' }) -join "`n"
+
+    if ($ens.IndexOf('function Test-PredatesWake') -lt 0) { throw 'ensure-all 没有唤醒宽限的统一判据 Test-PredatesWake（两处杀进程还在按心跳年龄一刀切）' }
+    if ($ens -notmatch '\$age\s*-gt\s*\$wakeAge') { throw 'Test-PredatesWake 少了可证伪的那一半（心跳年龄必须大于「距上次唤醒」，否则醒来后真卡死也被放过）' }
+    if ($ens -notmatch '\$wakeAge\s*-ge\s*\$graceSec') { throw 'Test-PredatesWake 没有宽限上界（宽限常开 = 真卡死永远没人管）' }
+    if ($ens -notmatch '(?m)^\$killWakeGraceSec\s*=\s*180\s*$') { throw '唤醒宽限不是 180 秒口径（桥与守卫都是 5 秒一档的 beat，180 = 36 档；改太小照样白杀，改太大真卡死没人管）' }
+
+    $bS = $ensRaw.IndexOf('$bridgeScript = Join-Path')
+    $bE = $ensRaw.IndexOf('# 2) 看门狗')
+    if ($bS -lt 0 -or $bE -le $bS) { throw 'ensure-all 里找不到 1b) 滚轮桥段' }
+    $bSegRaw = $ensRaw.Substring($bS, $bE - $bS)
+    $bSeg = (($bSegRaw -split "`r?`n") | Where-Object { $_.TrimStart() -notlike '#*' }) -join "`n"
+    if ($bSeg -notmatch 'predates the wake') { throw '滚轮桥段没有唤醒留痕（心跳停在睡前时会被当「hung」杀掉）' }
+    if ($bSeg.IndexOf('predates the wake') -gt $bSeg.IndexOf('taskkill.exe /PID $bp')) { throw '滚轮桥的唤醒宽限写在杀之后（等于没写）' }
+    if ($bSeg -notmatch 'taskkill\.exe /PID \$bp') { throw '加了唤醒宽限却把滚轮桥的定点杀删了（真卡死没人管）' }
+    if ($bSeg -notmatch 'Test-PredatesWake') { throw '滚轮桥段没走统一判据（自己又写了一份，两处判据迟早漂）' }
+
+    $gS = $ensRaw.IndexOf('# >>> SessionGuard patch B >>>')
+    $gE = $ensRaw.IndexOf('# <<< SessionGuard patch B <<<')
+    if ($gS -lt 0 -or $gE -le $gS) { throw 'ensure-all 里找不到游戏守卫自愈段（patch B）' }
+    $gSegRaw = $ensRaw.Substring($gS, $gE - $gS)
+    $gSeg = (($gSegRaw -split "`r?`n") | Where-Object { $_.TrimStart() -notlike '#*' }) -join "`n"
+    if ($gSeg -notmatch 'predates the wake') { throw '守卫段没有唤醒留痕（心跳停在睡前时会被当「heartbeat stale」杀掉重拉）' }
+    if ($gSeg.IndexOf('predates the wake') -gt $gSeg.IndexOf('Stop-Process -Id $gp.Id')) { throw '守卫的唤醒宽限写在杀之后（等于没写）' }
+    if ($gSeg -notmatch 'Stop-Process -Id \$gp\.Id') { throw '加了唤醒宽限却把守卫的定点杀删了（真卡死没人管）' }
+    if ($gSeg -notmatch 'Test-PredatesWake') { throw '守卫段没走统一判据' }
+
+    # ---- 活体：把两段取到沙箱里跑，只看行为（文本对、行为错 是这一族的常见形态） ----
+    # 判据函数从源码里原样抽出来（不在用例里另写一份），宽限值也从源码里取
+    $hi = $ensRaw.IndexOf('function Test-PredatesWake')
+    $depth = 0; $he = -1; $seen = $false
+    for ($i = $hi; $i -lt $ensRaw.Length; $i++) {
+        $ch = $ensRaw[$i]
+        if ($ch -eq '{') { $depth++; $seen = $true }
+        elseif ($ch -eq '}') { $depth--; if ($seen -and $depth -eq 0) { $he = $i; break } }
+    }
+    if ($he -lt 0) { throw 'Test-PredatesWake 花括号不配对（抽不出来就没法验行为）' }
+    $helper = $ensRaw.Substring($hi, $he - $hi + 1)
+
+    $gm = [regex]::Match($ensRaw, '(?m)^\$killWakeGraceSec\s*=\s*(\d+)\s*$')
+    if (-not $gm.Success) { throw '取不到 $killWakeGraceSec 的值' }
+    $graceVal = [int]$gm.Groups[1].Value
+
+    $tmp = Join-Path $env:TEMP ('dsh_enswake_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    [void](New-Item -ItemType Directory -Path $tmp -Force)
+    $guardDir = Join-Path $tmp 'SessionGuard'
+    [void](New-Item -ItemType Directory -Path $guardDir -Force)
+    $guardExe = Join-Path $guardDir 'SessionGuard.exe'
+    # 守卫拿 ping.exe 的副本冒充：进程名叫 SessionGuard、路径对得上（能被定点杀），
+    # 重拉时无参数启动会立刻自己退出（不会留下挂着的窗口或等 stdin 的进程）
+    Copy-Item (Join-Path $env:SystemRoot 'System32\PING.EXE') $guardExe -Force
+    [IO.File]::WriteAllText((Join-Path $tmp 'wheel-bridge.ps1'), '# stub')
+    $out = Join-Path $tmp 'calls.txt'
+    $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $bridgeDummy = $null
+    $guardDummy = $null
+    $started = @()
+
+    # 真守卫（库外那个反作弊）不在本用例的射程内：先记下来，收尾必须还在
+    $realGuard = @()
+    foreach ($rp in @(Get-Process -Name 'SessionGuard' -ErrorAction SilentlyContinue)) {
+        try { if ($rp.Path -and ($rp.Path -ne $guardExe)) { $realGuard += $rp.Id } } catch { }
+    }
+
+    $startSleep = {
+        $si = New-Object System.Diagnostics.ProcessStartInfo
+        $si.FileName = $psExe
+        $si.Arguments = '-NoProfile -Command "Start-Sleep 300"'
+        $si.UseShellExecute = $false
+        $si.CreateNoWindow = $true
+        return [System.Diagnostics.Process]::Start($si)
+    }
+    $startGuard = {
+        $si = New-Object System.Diagnostics.ProcessStartInfo
+        $si.FileName = $guardExe
+        $si.Arguments = '-n 300 127.0.0.1'
+        $si.UseShellExecute = $false
+        $si.CreateNoWindow = $true
+        return [System.Diagnostics.Process]::Start($si)
+    }
+
+    try {
+        $head = @'
+$appDir = '__SAND__'
+$ErrorActionPreference = 'SilentlyContinue'
+$killWakeGraceSec = __GRACE__
+$global:__mutex = $true
+function Log([string]$m) { [IO.File]::AppendAllText('__OUT__', $m + "`n") }
+function ReadPid([string]$p) { $t = ''; try { if (Test-Path -LiteralPath $p) { $t = (([IO.File]::ReadAllText($p))).Trim() } } catch { }; if ($t -match '^\d+') { return [int]$t } return 0 }
+function ProcAlive([int]$q) { if ($q -le 0) { return $false }; return [bool](Get-Process -Id $q -ErrorAction SilentlyContinue) }
+function Test-Mutex([string]$n) { return [bool]$global:__mutex }
+function StartHiddenCmd([string]$cmd) { [IO.File]::AppendAllText('__OUT__', 'startcmd' + "`n"); return $true }
+function Get-ResumeAgeSec { return [int]$global:__wake }
+'@ -replace '__SAND__', $tmp -replace '__OUT__', $out -replace '__GRACE__', "$graceVal"
+
+        $gSegSbx = $gSegRaw.Replace('Join-Path $env:LOCALAPPDATA ''SessionGuard\SessionGuard.exe''', ('''' + $guardExe + ''''))
+        if ($gSegSbx -notmatch [regex]::Escape($guardExe)) { throw '守卫段没换到沙箱路径（这段改写过，用例得跟着调）' }
+        $runner = [scriptblock]::Create($head + "`n" + $helper + "`n" + $bSegRaw + "`n" + $gSegSbx)
+
+        $forms = @(
+            @{ tag = 'woke';  wake = 30   },   # 刚醒 30 秒 + 两份 beat 都是 3000 秒前 → 只许放过
+            @{ tag = 'awake'; wake = 5000 }    # 醒着 5000 秒 + 同样陈旧的 beat  → 宽限必须失效照旧杀
+        )
+        $global:__wake = 30
+        foreach ($f in $forms) {
+            [IO.File]::WriteAllText($out, '')
+            $beatF = Join-Path $tmp 'wheel-bridge.log'
+            [IO.File]::WriteAllText($beatF, 'beat stub')
+            (Get-Item -LiteralPath $beatF).LastWriteTime = (Get-Date).AddSeconds(-3000)
+            $ghbF = Join-Path $guardDir 'guard-heartbeat.txt'
+            [IO.File]::WriteAllText($ghbF, 'stub')
+            (Get-Item -LiteralPath $ghbF).LastWriteTime = (Get-Date).AddSeconds(-3000)
+
+            if (-not $bridgeDummy -or $bridgeDummy.HasExited) { $bridgeDummy = & $startSleep; Start-Sleep -Milliseconds 500 }
+            if (-not $guardDummy -or $guardDummy.HasExited) { $guardDummy = & $startGuard; Start-Sleep -Milliseconds 600 }
+            [IO.File]::WriteAllText((Join-Path $tmp 'wheel-bridge.pid'), "$($bridgeDummy.Id)")
+
+            $global:__wake = $f.wake   # 注入唤醒年龄（沙箱头的默认值已删，必须显式设）
+            $global:__mutex = $true
+            & $runner
+            Start-Sleep -Milliseconds 500
+
+            $logTxt = [IO.File]::ReadAllText($out)
+            $bridgeAlive = -not $bridgeDummy.HasExited
+            $guardAlive = -not $guardDummy.HasExited
+
+            if ($f.tag -eq 'woke') {
+                if ($bridgeAlive -eq $false) { throw ('刚醒 30 秒、桥的 beat 是睡前那份，巡检照样把桥杀了（白杀）：' + $logTxt) }
+                if ($logTxt -notmatch 'wheel-bridge beat \d+s predates the wake') { throw ('滚轮桥的唤醒档没生效或没留痕（雪崩前的一行日志就是唯一线索）：' + $logTxt) }
+                if ($logTxt -match 'startcmd') { throw ('唤醒宽限生效了却还是把桥重拉了（滚轮会哑几秒 + 钩子重装）：' + $logTxt) }
+                if ($guardAlive -eq $false) { throw ('刚醒 30 秒、守卫心跳是睡前那份，巡检照样把反作弊守卫杀了（白杀，8 秒空窗）：' + $logTxt) }
+                if ($logTxt -notmatch 'SessionGuard heartbeat \d+s predates the wake') { throw ('守卫段的唤醒档没生效或没留痕：' + $logTxt) }
+            }
+            if ($f.tag -eq 'awake') {
+                if ($bridgeAlive) { throw ('醒着 5000 秒、beat 照样陈旧时没杀桥（唤醒宽限失了边界，真卡死就没人管了）：' + $logTxt) }
+                if ($logTxt -notmatch 'wheel-bridge hung') { throw ('桥被杀了却没有 hung 留痕（事后看不出是谁动的手）：' + $logTxt) }
+                if ($logTxt -match 'predates the wake') { throw ('宽限窗口之外还在按「刚睡醒」解释陈旧 beat（宽限常开 = 真卡死永远没人管）：' + $logTxt) }
+                if ($guardAlive) { throw ('守卫心跳陈旧、机器醒着 5000 秒时没杀（真卡死没人管）：' + $logTxt) }
+                if ($logTxt -notmatch 'SessionGuard (restarted|start FAILED)') { throw ('守卫被杀了却没有重拉/失败留痕：' + $logTxt) }
+            }
+        }
+    } finally {
+        foreach ($p in @($bridgeDummy, $guardDummy)) {
+            if ($p -and -not $p.HasExited) { try { & taskkill.exe /PID $p.Id /T /F 2>&1 | Out-Null } catch { } }
+        }
+        # 收尾把沙箱那份 exe 起出来的残留也清掉（只认路径，绝不碰真的守卫）
+        foreach ($rp in @(Get-Process -Name 'SessionGuard' -ErrorAction SilentlyContinue)) {
+            try { if ($rp.Path -eq $guardExe) { & taskkill.exe /PID $rp.Id /T /F 2>&1 | Out-Null } } catch { }
+        }
+        Start-Sleep -Milliseconds 400
+        try { [System.IO.Directory]::Delete($tmp, $true) } catch { }
+    }
+
+    # 用例不许误伤库外那个真守卫
+    foreach ($pid0 in $realGuard) {
+        if (-not (Get-Process -Id $pid0 -ErrorAction SilentlyContinue)) { throw ('用例把真正的反作弊守卫（pid=' + $pid0 + '）杀掉了 —— 判据认错了进程名/路径') }
+    }
+
+    '刚醒 30 秒 + beat 停在睡前 → 桥与守卫都只记一行放过、零杀零重拉；醒着 5000 秒 + 同样陈旧 → 宽限失效、照旧杀并留痕（静态 + 沙箱两形态）'
+} -Hint '症状：每次睡眠唤醒后 ensure-all.log 里出现 wheel-bridge hung (no beat Ns) 或 SessionGuard restarted (heartbeat stale Ns)，而 N 正好是这一觉的长度 —— 机器在睡，不是组件卡死'
+
+Test-Case RES-032 '健壮' '自检（verify.ps1）的守卫段跨睡眠不许假红（绝对年龄里含着机器睡觉的时间）' medium {
+    # 2026-12-12：verify.ps1 的「游戏守卫」段是这一族里最后一块没有唤醒档的判据 —— 它拿
+    # guard-heartbeat.txt 的**绝对年龄**比 600 秒，而机器睡多久这份心跳就停多久：一觉醒来
+    # $gStale 是 78,000 秒，立刻判「已 78,000 秒没恢复，自愈也失败过」，可那时 ensure-all 的
+    # 唤醒宽限（2026-12-11，180 秒）正故意不动它，守卫醒后还要一两分钟才刷心跳。
+    # 真机证据（本轮的 21.8 小时长睡）：机器 12-12 01:06:39 睡下、22:53:36 醒，
+    # guard-heartbeat.txt 到 22:56 才更新 —— 中间那 2.4 分钟里这一段必报红。
+    # 判据：标记写在睡之前时（$gStale -gt $awakeAge），「多久没恢复」只算醒来之后那一段；
+    # 可证伪的那一半必须留着 —— 醒来之后才写的心跳照旧判过期，真卡死照旧红。
+    $root = Get-DshRoot
+    $vRaw = Read-Raw (Join-Path $root 'verify.ps1')
+    $vS = $vRaw.IndexOf('$guardExe = Join-Path $env:LOCALAPPDATA')
+    $vE = $vRaw.IndexOf('Write-Host "== HTTP 接口', [Math]::Max($vS, 0))
+    if ($vS -lt 0 -or $vE -le $vS) { throw 'verify.ps1 里找不到「游戏守卫」段（锚点变了，用例得跟着调）' }
+    $blkRaw = $vRaw.Substring($vS, $vE - $vS)
+    $blk = (($blkRaw -split "`r?`n") | Where-Object { $_.TrimStart() -notlike '#*' }) -join "`n"
+
+    # ---- 静态：形状对不对 ----
+    if ($blk.IndexOf('$awakeAge') -lt 0) { throw '守卫段没有看「机器清醒多久」（跨睡眠后按绝对年龄判必假红）' }
+    if ($blk -notmatch '\$gStale\s+-gt\s+\$awakeAge') { throw '守卫段少了可证伪的那一半（心跳要比「距上次唤醒」还老才算写在睡之前，否则醒来后真卡死也被放过）' }
+    if ($blk.IndexOf('$gJudge = $awakeAge') -lt 0) { throw '标记写在睡之前时没有把判据换成「醒来之后那一段」（宽限只是句注释）' }
+    if ($blk.IndexOf('$gJudge = $awakeAge') -gt $blk.IndexOf('if ($gJudge -gt 600)')) { throw '换判据写在比阈值之后（等于没换，还是拿 78,000 秒判红）' }
+    if ($blk -notmatch '\$gJudge\s+-gt\s+600') { throw '守卫段的 10 分钟阈值没落在「醒来之后那一段」上（有人改回 $gStale 了？）' }
+    if ($blk.IndexOf('guard.pid') -lt 0) { throw '守卫段把 guard.pid 兜底删了（心跳文件从没写过时看不出卡死）' }
+    if ($blk.IndexOf('Bad (') -lt 0) { throw '守卫段没有真卡死的 FAIL 路径（宽限常开 = 真卡死永远没人管）' }
+    if ($blk -notmatch '停在睡之前') { throw '守卫段没有「心跳停在睡之前」的留痕 —— 人看到 78,000 秒仍然会以为守卫坏了' }
+
+    # ---- 活体：把整段取到沙箱里跑，只看行为 ----
+    # 沙箱路径由 head 注入；$awakeAge 从 $global:__awake 每次运行时读（head 里不许写默认值，
+    # 否则第二次形态永远读到那个默认值 —— 12-11 的坑）。
+    $tmp = Join-Path $env:TEMP ('dsh_vguard_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    $guardDir = Join-Path $tmp 'SessionGuard'
+    [void](New-Item -ItemType Directory -Path $guardDir -Force)
+    $guardExe = Join-Path $guardDir 'SessionGuard.exe'
+    [IO.File]::WriteAllText($guardExe, '')   # 只要「装过」这个事实，不启动它
+    $beatF = Join-Path $guardDir 'guard-heartbeat.txt'
+    $out = Join-Path $tmp 'calls.txt'
+    try {
+        $head = @'
+$ErrorActionPreference = 'SilentlyContinue'
+$InstallDir = '__SAND__'
+$awakeAge = [int]$global:__awake
+function Ok([string]$m)   { [IO.File]::AppendAllText('__OUT__', 'OK|' + $m + "`n") }
+function Bad([string]$m)  { [IO.File]::AppendAllText('__OUT__', 'BAD|' + $m + "`n") }
+function Info([string]$m) { [IO.File]::AppendAllText('__OUT__', 'INFO|' + $m + "`n") }
+'@ -replace '__SAND__', $tmp -replace '__OUT__', $out
+        $sbx = $blkRaw.Replace('Join-Path $env:LOCALAPPDATA ''SessionGuard\SessionGuard.exe''', ('''' + $guardExe + ''''))
+        if ($sbx -notmatch [regex]::Escape($guardDir)) { throw '守卫段没换到沙箱路径（这段改写过，用例得跟着调）' }
+        $runner = [scriptblock]::Create($head + "`n" + $sbx)
+
+        $forms = @(
+            @{ tag = 'woke';       wake = 40;   age = 78000 },
+            @{ tag = 'awake';      wake = 5000; age = 78000 },
+            @{ tag = 'afterWake';  wake = 5000; age = 900   },
+            @{ tag = 'noEvidence'; wake = -1;   age = 900   }
+        )
+        foreach ($f in $forms) {
+            [IO.File]::WriteAllText($beatF, 'stub')
+            (Get-Item -LiteralPath $beatF).LastWriteTime = (Get-Date).AddSeconds(-1 * $f.age)
+            [IO.File]::WriteAllText($out, '')
+            $global:__awake = $f.wake
+            & $runner
+            $logTxt = ''
+            try { $logTxt = [IO.File]::ReadAllText($out) } catch { }
+            $badLines = @([regex]::Matches($logTxt, '(?m)^BAD\|.*$'))
+            $hasSleepNote = [bool]($logTxt -match '停在睡之前')
+
+            if ($f.tag -eq 'woke') {
+                # 刚醒 40 秒、心跳停在 21.7 小时前 → 只许 info 放过
+                if ($badLines.Count -gt 0) { throw ('刚醒 40 秒、心跳是睡前那份，自检照样判「自愈也失败」（唤醒后 2 分钟的假红）：' + $logTxt) }
+                if (-not $hasSleepNote) { throw ('守卫段没把「心跳停在睡之前」说出来 —— 人只看到 78,000 秒会以为守卫坏了：' + $logTxt) }
+            }
+            if ($f.tag -eq 'awake') {
+                # 醒着 5000 秒、心跳照样陈旧 → 宽限必须失效
+                if ($badLines.Count -eq 0) { throw ('醒着 5000 秒、心跳 78,000 秒没更新时没红（宽限常开 = 真卡死永远没人管）：' + $logTxt) }
+                if ($logTxt -notmatch '醒来后已') { throw ('红是红了，但没说清「醒来后多久」—— 排障时看不出这是跨睡眠的那一段：' + $logTxt) }
+            }
+            if ($f.tag -eq 'afterWake') {
+                # 心跳比「距上次唤醒」新 = 醒来之后才写的 → 不许被宽限遮住
+                if ($badLines.Count -eq 0) { throw ('心跳是醒来之后写的（900s < 清醒 5000s），却被当成跨睡眠放过 —— 可证伪的那一半丢了：' + $logTxt) }
+            }
+            if ($f.tag -eq 'noEvidence') {
+                # 拿不到唤醒事件（$awakeAge = -1）→ 不许放宽，照旧按绝对年龄判
+                if ($badLines.Count -eq 0) { throw ('拿不到「距上次唤醒」（$awakeAge = -1）时判据被放宽了 —— 换机 / 事件日志缺项就再也抓不到真卡死：' + $logTxt) }
+            }
+        }
+    } finally {
+        try { [System.IO.Directory]::Delete($tmp, $true) } catch { }
+    }
+
+    '标记写在睡之前时只算「醒来之后那一段」（刚醒 40 秒 + 心跳 21.7 小时前 → 只 info 且留痕）；醒着 5000 秒仍陈旧 → 照旧红；醒来后才写的心跳与拿不到唤醒事件两种情形都不许被宽限遮住（静态 + 沙箱四形态）'
+} -Hint '症状：睡眠唤醒后立刻跑 verify.ps1，报「游戏守卫已 78000 秒没恢复，自愈也失败过」，而 guard-heartbeat.txt 过一两分钟就自己刷新了 —— 78000 是这一觉的长度，不是守卫卡死'
+
+Test-Case RES-033 '健壮' '自检（verify.ps1）的启动链段只判最新一轮，被睡眠打断的那一轮不许判「卡住」' medium {
+    # 2026-12-13：启动链段是「判据只覆盖一半时间窗」这条线剩下的最后一处，两个毛病挨在一起：
+    #   ① 起点是**绝对年龄**：$ageSec 从 start 行算到「现在」，而机器睡多久这一段就白涨多久。
+    #      一轮启动链要跑 15~45 秒（等 explorer 4s + 等抽屉最多 30s），睡眠正好落在中间时
+    #      start 写了、done 没写，醒来 ageSec 是「这一觉的长度」→ 判「卡住了」。
+    #   ② 最新一轮没 done 且 ≤120 秒时用 continue 跳到**上一条**轮次，再把它当成「最近一轮」
+    #      下结论 —— 上一条留着 STILL DOWN 就当场报红，而上一条早被这一轮取代了。
+    #      「建完任务顺手跑一次自检」正好落在这 120 秒里，所以②会真的咬人。
+    # 判据：只判最新一轮；最新一轮没 done 且起点比「距上次唤醒」还老 ⇒ 被睡眠打断，不下结论。
+    # 可证伪的那一半必须留着：醒着的时间比这一轮还长、又过了 120 秒仍没 done 的照旧判卡住；
+    # 时间戳解析不出来（日志格式坏了）也不许吃这个宽限；最新一轮自己带 STILL DOWN 照旧报红。
+    $root = Get-DshRoot
+    $vRaw = Read-Raw (Join-Path $root 'verify.ps1')
+    $vS = $vRaw.IndexOf('$sal = Join-Path $InstallDir ''start-all.log''')
+    $vE = $vRaw.IndexOf('$awl = Join-Path $InstallDir')
+    if ($vS -lt 0 -or $vE -le $vS) { throw 'verify.ps1 里找不到「启动链」段（锚点变了，用例得跟着调）' }
+    $blkRaw = $vRaw.Substring($vS, $vE - $vS)
+    $blk = (($blkRaw -split "`r?`n") | Where-Object { $_.TrimStart() -notlike '#*' }) -join "`n"
+
+    # ---- 静态：形状对不对 ----
+    if ($blk.IndexOf('$rounds[-1]') -lt 0) { throw '启动链段没有「只判最新一轮」——拿旧轮次下结论就是「把历史当现在」' }
+    if ($blk.IndexOf('$i -eq ($rounds.Count - 1)') -ge 0) { throw '启动链段还留着「最新一轮在跑就 continue 到上一条」的回退（会把上一条的结论写成「最近一轮」）' }
+    if ($blk.IndexOf('$awakeAge') -lt 0) { throw '启动链段没有看「机器清醒多久」（跨睡眠后按绝对年龄判必假红）' }
+    if ($blk -notmatch '\$ageSec\s+-gt\s+\$awakeAge') { throw '启动链段少了可证伪的那一半（起点要比「距上次唤醒」还老才算跨过睡眠）' }
+    if ($blk -notmatch '\$roundSlept\s*=\s*\(\s*\$ageKnown') { throw '跨睡眠宽限没有先要求「时间戳解析成功」（日志格式一坏，真卡死会永久变成 info）' }
+    if ($blk -notmatch '\$ageSec\s+-le\s+120') { throw '「这一轮还在跑」的 120 秒闸没了（启动链要跑 15~45 秒，没有这闸每轮都报卡住）' }
+    if ($blk.IndexOf('启动链路最近一轮卡住了') -lt 0) { throw '没有真卡死的 FAIL 路径（宽限常开 = 真卡死永远没人管）' }
+    if ($blk.IndexOf('跨过了一次睡眠') -lt 0) { throw '没有「被睡眠打断」的留痕 —— 人看到一串旧轮次仍然会以为启动链坏了' }
+
+    # ---- 活体：整段取到沙箱里跑，只看行为（$awakeAge 由 head 每次从注入值读，head 里不许写默认值） ----
+    $tmp = Join-Path $env:TEMP ('dsh_salchain_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    [void](New-Item -ItemType Directory -Path $tmp -Force)
+    $logf = Join-Path $tmp 'start-all.log'
+    $out = Join-Path $tmp 'calls.txt'
+    try {
+        $head = @'
+$ErrorActionPreference = 'SilentlyContinue'
+$InstallDir = '__SAND__'
+$awakeAge = [int]$global:__awake
+function Ok([string]$m)   { [IO.File]::AppendAllText('__OUT__', 'OK|' + $m + "`n") }
+function Bad([string]$m)  { [IO.File]::AppendAllText('__OUT__', 'BAD|' + $m + "`n") }
+function Info([string]$m) { [IO.File]::AppendAllText('__OUT__', 'INFO|' + $m + "`n") }
+'@ -replace '__SAND__', $tmp -replace '__OUT__', $out
+        $runner = [scriptblock]::Create($head + "`n" + $blkRaw)
+        $now = Get-Date
+        $enc = New-Object System.Text.UTF8Encoding($false)
+        $T = { param([int]$s, [string]$x) $now.AddSeconds(-1 * $s).ToString('yyyy-M-d H:mm:ss') + '  ' + $x }
+
+        $forms = @(
+            # 刚醒 40 秒，最新一轮起点在 10 小时前、没 done、也没有 STILL DOWN
+            @{ tag = 'woke'; awake = 40; lines = @((& $T 36900 'start: appDir=C:\x'), (& $T 36880 'lively: already running')) },
+            # 同一条日志，但机器已经醒着 99999 秒（比这一轮还老）→ 宽限必须失效
+            @{ tag = 'hung'; awake = 99999; lines = @((& $T 36900 'start: appDir=C:\x'), (& $T 36880 'lively: already running')) },
+            # 最新一轮在跑（30 秒前），上一条是 10 分钟前那轮且留着 STILL DOWN — 不许拿上一条下结论
+            @{ tag = 'inflight'; awake = 99999; lines = @((& $T 600 'start: appDir=C:\x'), (& $T 595 'drawer: STILL DOWN after start'), (& $T 590 'agent: up'), (& $T 590 'done'), (& $T 30 'start: appDir=C:\x'), (& $T 28 'lively: already running')) },
+            # 正常一轮
+            @{ tag = 'done'; awake = 99999; lines = @((& $T 600 'start: appDir=C:\x'), (& $T 598 'lively: already running'), (& $T 596 'drawer: already running'), (& $T 594 'agent: already up'), (& $T 594 'done')) },
+            # 时间戳解析不出来 → 不许吃跨睡眠宽限
+            @{ tag = 'badstamp'; awake = 40; lines = @('XXXX-1-1 99:99:99  start: appDir=C:\x', 'XXXX-1-1 99:99:99  lively: already running') },
+            # 最新一轮自己带 STILL DOWN（真失败）→ 不许被「还在跑」吞掉
+            @{ tag = 'downNewest'; awake = 99999; lines = @((& $T 30 'start: appDir=C:\x'), (& $T 20 'drawer: STILL DOWN after start')) }
+        )
+        foreach ($f in $forms) {
+            [IO.File]::WriteAllLines($logf, [string[]]$f.lines, $enc)
+            [IO.File]::WriteAllText($out, '')
+            $global:__awake = $f.awake
+            & $runner
+            $txt = ''
+            try { $txt = [IO.File]::ReadAllText($out) } catch { }
+            $bad = @([regex]::Matches($txt, '(?m)^BAD\|.*$'))
+
+            if ($f.tag -eq 'woke') {
+                if ($bad.Count -gt 0) { throw ('刚醒 40 秒、最新一轮起点在睡之前，自检照样判「启动链路卡住了」：' + $txt) }
+                if ($txt -notmatch '跨过了一次睡眠') { throw ('没把「被睡眠打断」说出来 —— 人只看到一串旧轮次会以为启动链坏了：' + $txt) }
+            }
+            if ($f.tag -eq 'hung') {
+                if ($bad.Count -eq 0) { throw ('醒着 99999 秒、最新一轮 36900 秒还没 done 时没红（宽限常开 = 真卡死永远没人管）：' + $txt) }
+                if ($txt -notmatch '卡住了') { throw ('红是红了，但没说是「卡住」：' + $txt) }
+            }
+            if ($f.tag -eq 'inflight') {
+                if ($bad.Count -gt 0) { throw ('最新一轮正在跑，却拿上一条轮次的 STILL DOWN 报了红：' + $txt) }
+                if ($txt -match '走到 done') { throw ('最新一轮还在跑，结论里却说「最近一轮走到 done」—— 那是上一条轮次：' + $txt) }
+                if ($txt -notmatch '还在跑') { throw ('没有说清「最新一轮还在跑」：' + $txt) }
+            }
+            if ($f.tag -eq 'done') {
+                if ($bad.Count -gt 0) { throw ('正常一轮（走完 done）被判失败：' + $txt) }
+                if ($txt -notmatch '^OK\|启动链路最近一轮走到 done') { throw ('正常一轮没报 Ok：' + $txt) }
+            }
+            if ($f.tag -eq 'badstamp') {
+                if ($bad.Count -eq 0) { throw ('时间戳解析不出来时判据被放宽了（日志格式坏掉就再也抓不到卡死）：' + $txt) }
+            }
+            if ($f.tag -eq 'downNewest') {
+                if ($bad.Count -eq 0) { throw ('最新一轮自己带着 STILL DOWN，却被「还在跑」吞掉：' + $txt) }
+                if ($txt -notmatch 'STILL DOWN') { throw ('红了但没带 STILL DOWN 原文：' + $txt) }
+            }
+        }
+    } finally {
+        try { [System.IO.Directory]::Delete($tmp, $true) } catch { }
+    }
+
+    '只判最新一轮（上一条的 STILL DOWN 不再冒充「最近一轮」）；起点早于唤醒时刻 → 只 info 并留痕；醒够久仍没 done / 时间戳坏掉 / 最新一轮自己 STILL DOWN 三种照旧红（静态 + 沙箱六形态）'
+} -Hint '症状：建完任务 15 秒内跑 verify.ps1，报「启动链路最近一轮卡住了」或「有 STILL DOWN」，可那一刻启动链正在跑；或睡眠落在启动链中间，醒来报「卡住」而 ensure-all 早已把四件套补齐'
+
+Test-Case RES-034 '健壮' '延迟红线认得「机器刚醒」：冷 I/O 不算代理抖动，醒够了照旧判红' medium {
+    # 2026-12-13：本轮唯一的真失败是 RUN-007（最慢 218ms / 复跑一次 278ms，红线 200ms）。
+    # 查 dsh-agent.log 后不是代理里多了同步慢调用，而是**唤醒后的冷 I/O**：
+    #   12-12 22:53:36 唤醒 → 22:53:50 那次 /state.js 11875ms
+    #   12-13 11:32:21 唤醒 → 11:32:32 6922ms、11:32:56 9484ms，之后 1422→672→203→… 逐轮衰减
+    # 慢的那几次 cache=0 列表里 web / bal 有的有、有的没有 → 与「余额探测」「3080 探测」无关，
+    # 整机页面要重新从休眠文件换回来。这与 §8-47/50/51/52 是同一族：判据不认识刚醒。
+    # 判据：红线不动（200ms 不动），只在「醒着不到 900 秒」时把结论降成 warn 并写清「刚醒 N 秒」；
+    # 醒满 900 秒还超线、或拿不到唤醒信息（$null）⇒ 照旧 fail —— 这三条必须留着，否则宽限常开。
+    $root = Get-DshRoot
+    $runRaw = Read-Raw (Join-Path $root 'tests\cases\40-runtime.ps1')
+    $libRaw = Read-Raw (Join-Path $root 'tests\lib\DshTest.ps1')
+
+    # ---- 静态：宽限的边界与接线 ----
+    if ($libRaw -notmatch '\$script:DshLatencyGraceSec\s*=\s*900') { throw '延迟宽限没有 900 秒常量（写死在别处就没人能核）' }
+    if ($libRaw -notmatch '\$script:DshLatencyGraceSec\s+-gt\s+0') { throw '宽限常量没被函数读到（改成 0 也挡不住，等于常开）' }
+    if ($libRaw -notmatch '\$script:DshLatencyLimitMs\s*=\s*200(?![0-9])') { throw '延迟红线没有单一常量 200（2026-12-15 起：改阈值只该改这一处）' }
+    if ($libRaw -match '\[int\]\$limit\s*=\s*200') { throw 'Get-DshLatencyVerdict 的默认值还写死 200（改常量漏这里等于白改）' }
+    if ($libRaw.IndexOf('$limit = $script:DshLatencyLimitMs') -lt 0) { throw 'Get-DshLatencyVerdict 没读共享的 200ms 常量（默认值还是自己写死的）' }
+    if ($libRaw.IndexOf('function Get-DshLatencyVerdict') -lt 0) { throw '没有 Get-DshLatencyVerdict（判据散落在各个用例里，改一处漏两处）' }
+    foreach ($id in @('RUN-004', 'RUN-007')) {
+        $s = $runRaw.IndexOf('Test-Case ' + $id + ' ')
+        if ($s -lt 0) { throw ($id + ' 不见了') }
+        $e = $runRaw.IndexOf('Test-Case ', $s + 20)
+        if ($e -le $s) { $e = $runRaw.Length }
+        $blk = $runRaw.Substring($s, $e - $s)
+        if ($blk.IndexOf('Get-DshLatencyVerdict') -lt 0) { throw ($id + ' 没用统一判据（还在一刀切 >200ms 就红）') }
+        if ($blk -notmatch '-limit\s+\$(script:DshLatencyLimitMs|latLimit)') { throw ($id + ' 没用共享的延迟红线常量（-limit 又写死成字面量，改阈值会漏）') }
+        if ($blk -match '-gt\s+200\b') { throw ($id + ' 又把 200 写成字面量比较了（应读 $script:DshLatencyLimitMs）') }
+        if ($blk -notmatch '\$lv\.Status\s+-eq\s+''fail''') { throw ($id + ' 的 FAIL 路径没走判据（自己另比一次 >200ms 就等于宽限白加）') }
+        $badThrow = @(($blk -split "`r?`n") | Where-Object { $_ -match 'throw' -and $_ -match '-gt\s*200' })
+        if ($badThrow.Count -gt 0) { throw ($id + ' 还有一行是「>200ms 就直接 throw」（判据接线被绕过去了）：' + $badThrow[0].Trim()) }
+        if ($blk.IndexOf('throw') -lt 0) { throw ($id + ' 没有 FAIL 路径（宽限常开 = 真抖动永远没人管）') }
+    }
+
+    # ---- 活体：纯函数六形态（宽限的两侧边界都要咬住） ----
+    $cases = @(
+        @{ tag = '快';            ms = 150; awake = @{ Seconds = 40 };   want = 'ok' },
+        @{ tag = '正好 200';      ms = 200; awake = @{ Seconds = 40 };   want = 'ok' },
+        @{ tag = '刚醒 40 秒';    ms = 201; awake = @{ Seconds = 40 };   want = 'warn' },
+        @{ tag = '刚醒 899 秒';   ms = 201; awake = @{ Seconds = 899 };  want = 'warn' },
+        @{ tag = '醒满 900 秒';   ms = 201; awake = @{ Seconds = 900 };  want = 'fail' },
+        @{ tag = '醒着 5000 秒';  ms = 201; awake = @{ Seconds = 5000 }; want = 'fail' },
+        @{ tag = '拿不到唤醒';    ms = 201; awake = $null;               want = 'fail' }
+    )
+    foreach ($c in $cases) {
+        $v = Get-DshLatencyVerdict -ms $c.ms -limit 200 -awake $c.awake -what '/t.js'
+        if ($v.Status -ne $c.want) {
+            throw ('「' + $c.tag + '」被判成 ' + $v.Status + '（应为 ' + $c.want + '）：' + $v.Why)
+        }
+    }
+    $w = Get-DshLatencyVerdict -ms 500 -limit 200 -awake @{ Seconds = 120 }
+    if ($w.Why -notmatch '刚醒 120 秒') { throw ('warn 里没说清「刚醒多久」—— 人还是分不出冷 I/O 与真抖动：' + $w.Why) }
+    # 2026-12-15：默认红线也必须还是 200ms（不传 -limit 时读单一常量）
+    $d1 = Get-DshLatencyVerdict -ms 200 -awake @{ Seconds = 5000 }
+    if ($d1.Status -ne 'ok') { throw ('默认红线不是 200ms（200ms 应判 ok）：' + $d1.Status + ' ' + $d1.Why) }
+    $d2 = Get-DshLatencyVerdict -ms 201 -awake @{ Seconds = 5000 }
+    if ($d2.Status -ne 'fail') { throw ('默认红线不是 200ms（201ms 应判 fail）：' + $d2.Status + ' ' + $d2.Why) }
+
+    '超线 + 醒着 <900 秒 ⇒ warn 且写明「刚醒 N 秒」；200ms 单一常量、醒满 900 秒 / 拿不到唤醒信息照旧 fail；RUN-004 与 RUN-007 都接了这条判据（静态 + 七形态活体 + 默认红线双侧）'
+} -Hint '症状：昨晚跑夜间自检报「state.js 最慢 218ms（明细 218,190,13,13,12）」，而 dsh-agent.log 里同一时段的慢请求全在唤醒后十几分钟内、cache=0 列表里没有共同的那一项 —— 是机器刚从休眠回来，不是代理多了同步慢调用'
+Test-Case RES-035 '健壮' '自检（verify.ps1）的「代理心跳与端口」段认睡眠唤醒：醒来十几秒内不许报「连不上」' medium {
+    # 2026-12-14：这一族（判据把绝对年龄 / 绝对可达当成「现在」）最后一段没人管的就是
+    # verify.ps1 的「代理心跳与端口」—— 心跳 `$hbAge -le 45` 一刀切、端口 `Test-Tcp 600` 一刀切。
+    # 真机证据（本轮自动化就是在唤醒后 13 秒起跑的）：12-13 23:20:32 睡下、12-14 21:07:23 醒，
+    #   agent-watch.log 21:07:36（+13 秒）记 `agent unhealthy #1 pid=13240 alive=True hb=True port=False`
+    #   —— 进程在、心跳新鲜，400ms 的 TCP 探测就是打不住；dsh-agent.log 同一时刻第一次
+    #   /state.js 6516ms，到 21:08:13 才回到 46ms。旧写法落在这个窗口里必报
+    #   「127.0.0.1:17433 连不上（代理没监听）」→ 退出码 1，而代理完全正常。
+    # 判据：①静态 —— 段里必须看 $awakeAge；必须有可证伪的那一半（$hbAge -gt $awakeAge ⇒
+    #   心跳必然写在醒来之前）；宽限必须有 120 秒边界；端口宽限必须同时要求「进程在」
+    #   （$agentAlive）；两条真 FAIL 路径（心跳过期 / 连不上）都不许删。
+    #   ②沙箱七形态（整段抽出来跑，$awakeAge / $agentAlive / Test-Tcp 由 sandbox 注入、心跳现造）。
+    $root = Get-DshRoot
+    $vRaw = Read-Raw (Join-Path $root 'verify.ps1')
+    $vS = $vRaw.IndexOf('$hbFresh = $false')
+    $vE = $vRaw.IndexOf('Write-Host "== 游戏守卫')
+    if ($vS -lt 0 -or $vE -le $vS) { throw 'verify.ps1 里找不到「代理心跳与端口」段（锚点变了，用例得跟着调）' }
+    $blkRaw = $vRaw.Substring($vS, $vE - $vS)
+    $blk = (($blkRaw -split "`r?`n") | Where-Object { $_.TrimStart() -notlike '#*' }) -join "`n"
+
+    # ---- 静态：宽限的形状 ----
+    if ($blk.IndexOf('$awakeAge') -lt 0) { throw '「代理心跳与端口」段没看「机器清醒多久」（跨睡眠后按绝对年龄判必假红）' }
+    if ($blk -notmatch '\$hbAge\s+-gt\s+\$awakeAge') { throw '心跳宽限少了可证伪的那一半（心跳要比「距上次唤醒」还老才算写在睡之前）' }
+    if ($blk -notmatch '\$awakeAge\s+-le\s+120') { throw '宽限没有 120 秒边界（常开 = 真假死永远被 info 吞掉）' }
+    if ($blk.IndexOf('$agentAlive') -lt 0) { throw '端口宽限没要求「代理进程在」（进程死了也照样放过）' }
+    if ($blk.IndexOf('心跳过期') -lt 0) { throw '心跳的真 FAIL 路径没了（宽限常开 = 真假死没人管）' }
+    if ($blk.IndexOf('连不上（代理没监听）') -lt 0) { throw '端口的真 FAIL 路径没了（宽限常开 = 真没监听没人管）' }
+    if ($blk.IndexOf('$tcpOk') -lt 0) { throw '端口探测结果没落到变量上（拿不到结果就分不出该红还是该放过）' }
+
+    # ---- 活体：整段取到沙箱里跑，只看行为 ----
+    $tmp = Join-Path $env:TEMP ('dsh_agenthb_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    [void](New-Item -ItemType Directory -Path $tmp -Force)
+    $hbf = Join-Path $tmp 'dsh-agent.hb'
+    $out = Join-Path $tmp 'calls.txt'
+    try {
+        $head = @'
+$ErrorActionPreference = 'SilentlyContinue'
+$InstallDir = '__SAND__'
+$AgentPort = 17433
+$awakeAge = [int]$global:__awake
+$agentAlive = [bool]$global:__alive
+function Test-Tcp([int]$p, [int]$ms = 400) { return [bool]$global:__tcp }
+function Ok([string]$m)   { [IO.File]::AppendAllText('__OUT__', 'OK|' + $m + "`n") }
+function Bad([string]$m)  { [IO.File]::AppendAllText('__OUT__', 'BAD|' + $m + "`n") }
+function Info([string]$m) { [IO.File]::AppendAllText('__OUT__', 'INFO|' + $m + "`n") }
+'@ -replace '__SAND__', $tmp -replace '__OUT__', $out
+        $runner = [scriptblock]::Create($head + "`n" + $blkRaw)
+
+        $forms = @(
+            @{ tag = 'ok';          hb = 5;     awake = 99999; alive = $true;  tcp = $true },
+            @{ tag = 'wokehb';      hb = 30000; awake = 40;    alive = $true;  tcp = $true },
+            @{ tag = 'hungHB';      hb = 300;   awake = 99999; alive = $true;  tcp = $true },
+            @{ tag = 'portwoke';    hb = 5;     awake = 40;    alive = $true;  tcp = $false },
+            @{ tag = 'portdead';    hb = 5;     awake = 40;    alive = $false; tcp = $false },
+            @{ tag = 'portexpired'; hb = 5;     awake = 5000;  alive = $true;  tcp = $false },
+            @{ tag = 'portnoawake'; hb = 5;     awake = -1;    alive = $true;  tcp = $false }
+        )
+        $enc = New-Object System.Text.UTF8Encoding($false)
+        foreach ($f in $forms) {
+            [IO.File]::WriteAllText($hbf, 'x', $enc)
+            (Get-Item $hbf).LastWriteTime = (Get-Date).AddSeconds(-1 * $f.hb)
+            [IO.File]::WriteAllText($out, '')
+            $global:__awake = $f.awake
+            $global:__alive = $f.alive
+            $global:__tcp = $f.tcp
+            & $runner
+            $txt = ''
+            try { $txt = [IO.File]::ReadAllText($out) } catch { }
+            $bad = @([regex]::Matches($txt, '(?m)^BAD\|.*$'))
+
+            if ($f.tag -eq 'ok') {
+                if ($bad.Count -gt 0) { throw ('心跳 5 秒前、端口通，却报了失败：' + $txt) }
+                if ($txt -notmatch '(?m)^OK\|心跳新鲜') { throw ('正常态没报「心跳新鲜」：' + $txt) }
+                if ($txt -notmatch '(?m)^OK\|127\.0\.0\.1:17433 可连接') { throw ('端口通却没报可连接：' + $txt) }
+            }
+            if ($f.tag -eq 'wokehb') {
+                if ($bad.Count -gt 0) { throw ('刚醒 40 秒、心跳停在睡之前，自检照样判「心跳过期」：' + $txt) }
+                if ($txt -notmatch '停在睡之前') { throw ('没把「心跳停在睡之前」说出来，人还是分不出冷启动与假死：' + $txt) }
+            }
+            if ($f.tag -eq 'hungHB') {
+                if ($bad.Count -eq 0) { throw ('醒着 99999 秒、心跳 300 秒没更新时没红（宽限常开 = 真假死没人管）：' + $txt) }
+                if ($txt -notmatch '心跳过期') { throw ('红了但没说是心跳过期：' + $txt) }
+            }
+            if ($f.tag -eq 'portwoke') {
+                if ($bad.Count -gt 0) { throw ('刚醒 40 秒、进程在且心跳新鲜，端口一次没连上就判失败（真机 +13 秒正是这个形状）：' + $txt) }
+                if ($txt -notmatch '连不上，但机器才醒') { throw ('放过端口失败时没说清原因：' + $txt) }
+            }
+            if ($f.tag -eq 'portdead') {
+                if ($bad.Count -eq 0) { throw ('代理进程已死、端口连不上，却被唤醒宽限吞掉：' + $txt) }
+            }
+            if ($f.tag -eq 'portexpired') {
+                if ($bad.Count -eq 0) { throw ('醒着 5000 秒、端口还是连不上，宽限必须失效：' + $txt) }
+            }
+            if ($f.tag -eq 'portnoawake') {
+                if ($bad.Count -eq 0) { throw ('拿不到唤醒事件（$awakeAge=-1）时判据被放宽了：' + $txt) }
+            }
+        }
+    } finally {
+        try { [System.IO.Directory]::Delete($tmp, $true) } catch { }
+    }
+
+    '心跳停在睡之前只 info 并留痕；端口在「刚醒 120 秒内 + 进程在 + 心跳有证据」时放过；醒过 120 秒 / 进程已死 / 拿不到唤醒事件三种照旧红（静态 7 条 + 沙箱七形态）'
+} -Hint '症状：从睡眠唤醒后十几秒内跑 verify.ps1（夜间自动化正是这个时机），报「127.0.0.1:17433 连不上（代理没监听）」或「心跳过期（几万秒）」，而 agent-watch.log 同一时刻记的是 alive=True hb=True port=False —— 进程在、心跳新鲜，只是冷启动的头几十秒打不住 600ms 探测'
+
+Test-Case RES-036 '健壮' '测试自己的 HTTP 超时也认「刚醒」：唤醒窗口内抬高，醒够了照旧用原超时' medium {
+    # 2026-12-16：延迟红线（RES-034）已经认「刚醒」，但测试自己发请求用的超时还是热态值 ——
+    # Test-DshApiUp 1200ms、RUN-004 3000ms、RUN-013 5000ms。真机数据：12-14 唤醒后第一次 /state.js
+    # 6516ms（超过 3000ms 超时），12-16 唤醒后 20:54:33 /scroll.js 2515ms、20:54:38~50 各个
+    # /state.js 890~1156ms。全量跑时前面静态用例会把代理暖起来所以少见，但 `-Case RUN-004` 单独跑
+    # 在刚醒时会直接报「请求失败：操作已超时」—— 与 RES-034/035 同一族：判据拿热态假设套唤醒窗口。
+    # 判据：①静态 —— 常量 DshHttpWakeTimeoutMs=15000、函数 Get-DshHttpTimeoutMs 必须读共享的
+    #   DshLatencyGraceSec；Invoke-DshHttp 必须把 Timeout / ReadWriteTimeout 都接到有效超时上，
+    #   不许还剩直用 $TimeoutMs 的两行；②纯函数七形态 —— 刚醒时小超时抬到 15000、更大的请求不被
+    #   压低；醒满 900 秒 / 拿不到唤醒信息 / 醒 5000 秒一律原样返回。
+    $root = Get-DshRoot
+    $libRaw = Read-Raw (Join-Path $root 'tests\lib\DshTest.ps1')
+    if ($libRaw -notmatch '\$script:DshHttpWakeTimeoutMs\s*=\s*15000(?![0-9])') { throw '唤醒窗口的 HTTP 超时抬手常量不是 15000' }
+    if ($libRaw.IndexOf('function Get-DshHttpTimeoutMs') -lt 0) { throw '没有 Get-DshHttpTimeoutMs（超时抬手逻辑散在各调用点就没法验）' }
+    $fs = $libRaw.IndexOf('function Get-DshHttpTimeoutMs')
+    $fe = $libRaw.IndexOf('function ', $fs + 30)
+    if ($fe -le $fs) { $fe = $libRaw.Length }
+    $fblk = $libRaw.Substring($fs, $fe - $fs)
+    if ($fblk.IndexOf('$script:DshLatencyGraceSec') -lt 0) { throw 'HTTP 超时抬手没读共享的 DshLatencyGraceSec（与延迟宽限脱钩会变成两套窗口）' }
+    if ($fblk -notmatch '\$awake\.Seconds\s+-lt\s+\$script:DshLatencyGraceSec') { throw 'HTTP 超时抬手少了「清醒秒数 < 宽限」这一半（会常开）' }
+    if ($fblk -notmatch '\$requested\s+-lt\s+\$script:DshHttpWakeTimeoutMs') { throw 'HTTP 超时抬手会把更大的调用方超时压低（只能抬，不能降）' }
+    $is = $libRaw.IndexOf('function Invoke-DshHttp')
+    if ($is -lt 0) { throw 'Invoke-DshHttp 不见了' }
+    $ie = $libRaw.IndexOf('# ---------------------------------------------------------------- 用例注册', $is)
+    if ($ie -le $is) { $ie = $libRaw.Length }
+    $iblk = $libRaw.Substring($is, $ie - $is)
+    if ($iblk.IndexOf('Get-DshHttpTimeoutMs') -lt 0) { throw 'Invoke-DshHttp 没调用 Get-DshHttpTimeoutMs（算出来的有效超时没人用）' }
+    if ($iblk -notmatch '\$req\.Timeout\s*=\s*\$effTimeout') { throw 'Invoke-DshHttp 的 Timeout 没接到有效超时上' }
+    if ($iblk -notmatch '\$req\.ReadWriteTimeout\s*=\s*\$effTimeout') { throw 'Invoke-DshHttp 的 ReadWriteTimeout 没接到有效超时上' }
+    if ($iblk -match '\$req\.(Timeout|ReadWriteTimeout)\s*=\s*\$TimeoutMs\b') { throw 'Invoke-DshHttp 里还有一处直接用 $TimeoutMs（改漏了）' }
+
+    $forms = @(
+        @{ tag = '刚醒 40s / Test-DshApiUp 1200'; req = 1200;  awake = @{ Seconds = 40 };   want = 15000 },
+        @{ tag = '刚醒 40s / RUN-004 3000';       req = 3000;  awake = @{ Seconds = 40 };   want = 15000 },
+        @{ tag = '刚醒 899s / RUN-013 5000';      req = 5000;  awake = @{ Seconds = 899 };  want = 15000 },
+        @{ tag = '刚醒 40s / 请求 20000 不压低';   req = 20000; awake = @{ Seconds = 40 };   want = 20000 },
+        @{ tag = '醒满 900s 原样 3000';           req = 3000;  awake = @{ Seconds = 900 };  want = 3000 },
+        @{ tag = '醒着 5000s 原样 1200';          req = 1200;  awake = @{ Seconds = 5000 }; want = 1200 },
+        @{ tag = '拿不到唤醒 原样 3000';           req = 3000;  awake = $null;              want = 3000 }
+    )
+    foreach ($f in $forms) {
+        $got = Get-DshHttpTimeoutMs -requested $f.req -awake $f.awake
+        if ($got -ne $f.want) { throw ('「' + $f.tag + '」得到 ' + $got + '（应为 ' + $f.want + '）') }
+    }
+
+    '刚醒窗口内 1200/3000/5000 → 15000，请求更大时不被压低；醒满 900 秒 / 无唤醒信息照旧原超时；Invoke-DshHttp 两个超时都已接线（静态 8 条 + 七形态）'
+} -Hint '症状：刚唤醒就单跑 RUN-004（或全量开头的活体组）报「请求失败：操作已超时 / 无法连接到远程服务器」，而 dsh-agent.log 同一时刻是第一次请求在换回内存（真机 6516ms）—— 与延迟红线是同一族的冷 I/O，不是代理没监听'
+Test-Case RES-037 '健壮' '沙箱互斥体名按测试进程隔离（两个 Run-Tests 并发跑时不许互相撞死）' low {
+    # 2026-12-17 实测：22:39「大肥鱼 每日巡检」StartWhenAvailable 补跑并启动了自己的 Run-Tests，
+    # 与本轮的全量复跑重叠；两边几乎同时跑到 RES-025，沙箱 wxmon 用的是固定互斥体名
+    # Global\DesktopPage_wxmon_SBX —— 先到的那份拿锁，后到的那份 WaitOne(0) 失败直接 exit 0，
+    # 于是「沙箱 wxmon 没有启动留痕（进程根本没跑起来）」→ RES-025 假红（中危），同一窗口
+    # RUN-007 也因两份测试争抢整机而报抖动 warn。沙箱目录是 GUID 的、端口是动态的，
+    # 唯独互斥体名写死了后缀 —— 只要两个测试进程并行就会撞。
+    # 判据（静态）：每个沙箱互斥体改名点都必须带进程唯一后缀（$PID 或 guid 的 $tag）。
+    $tAll = Read-Raw (Join-Path (Get-DshRoot) 'tests\cases\50-resilience.ps1')
+    $iSelf = $tAll.IndexOf('Test-Case RES-037')
+    if ($iSelf -lt 0) { throw '找不到 RES-037 自身（判据要按它切掉自引用）' }
+    $t = $tAll.Substring(0, $iSelf)
+    $sec = Read-Raw (Join-Path (Get-DshRoot) 'tests\cases\30-security.ps1')
+    $bad = @()
+    $check = @(
+        @{ name = 'Global\DesktopPage_hwmon_SANDBOX';   txt = $t },
+        @{ name = 'Global\DesktopPage_wxmon_SBX';      txt = $t },
+        @{ name = 'Global\DesktopPage_wxmon_HB';       txt = $t },
+        @{ name = 'Global\DesktopPage_hwmon_sbx';      txt = $t },
+        @{ name = 'Global\DesktopPage_agentwatch_SBX'; txt = $t },
+        @{ name = 'Local\DesktopPage_dshagent_SEC008'; txt = $sec }
+    )
+    foreach ($c in $check) {
+        $hit = @(($c.txt -split "`r?`n") | Where-Object { $_ -match [regex]::Escape($c.name) })
+        if ($hit.Count -eq 0) { $bad += ($c.name + ' 不见了（沙箱互斥体的改名点被删了？）'); continue }
+        foreach ($ln in $hit) {
+            if ($ln -notmatch '\$PID|\$tag') { $bad += ($c.name + ' 仍是固定名字（并发跑两个 Run-Tests 会撞互斥体）') }
+        }
+    }
+    if ($bad.Count -gt 0) { throw ($bad -join '；') }
+    '6 个沙箱互斥体改名点全部带进程唯一后缀（$PID 或 guid 的 $tag）；并发跑两份测试不再互撞'
+} -Hint '症状：每日巡检与本轮全量重叠时 RES-025 报「沙箱 wxmon 没有启动留痕（进程根本没跑起来）」—— 不是产品 bug，是两个 Run-Tests 撞了固定沙箱互斥体名'
+Test-Case RES-038 '健壮' '自检（verify.ps1）的「HTTP 接口」段认睡眠唤醒：冷 I/O 窗口内不许逐条报「GET /state.js 失败」' medium {
+    # 2026-12-18：verify.ps1 的「HTTP 接口」段是全脚本最后一处固定超时 —— 7 条 GET 全用
+    # -TimeoutSec 6、失败一律 Bad，与 RES-034/035/036 同一族：判据拿热态假设套唤醒窗口。
+    # 真机 dsh-agent.log：12-13 11:32:32（唤醒后 11 秒）/state.js 6922ms、11:32:56 9484ms；
+    # 12-14 21:07:44（+21 秒）6516ms；12-15 21:46:50 10781ms、21:48:42 41781ms。
+    # 旧写法落在这个窗口里会逐条报「GET /state.js 失败：操作已超时」→ 退出码 ≥1，而代理完全正常。
+    # 判据：①静态 —— 段里必须看 $awakeAge；默认 6 秒、唤醒窗内放宽到 15 秒且有 900 秒边界；
+    #   Invoke-WebRequest 必须接有效超时、不许还剩写死的 -TimeoutSec 6；失败宽限必须同时要求
+    #   「代理进程在」与「心跳有证据」；真 FAIL 路径（Bad "GET $ep 失败：）不许删。
+    #   ②沙箱七形态（整段取出来跑，Invoke-WebRequest 由 sandbox 桩掉并记录用了多少秒超时）。
+    $root = Get-DshRoot
+    $vRaw = Read-Raw (Join-Path $root 'verify.ps1')
+    $vS = $vRaw.IndexOf('$httpTimeoutSec = 6')
+    $vE = $vRaw.IndexOf('Write-Host "== 壁纸回传"')
+    if ($vS -lt 0 -or $vE -le $vS) { throw 'verify.ps1 里找不到「HTTP 接口」段（锚点变了，用例得跟着调）' }
+    $blkRaw = $vRaw.Substring($vS, $vE - $vS)
+    $blk = (($blkRaw -split "`r?`n") | Where-Object { $_.TrimStart() -notlike '#*' }) -join "`n"
+
+    # ---- 静态：唤醒档的形状 ----
+    if ($blk.IndexOf('$awakeAge') -lt 0) { throw '「HTTP 接口」段没看「机器清醒多久」（跨睡眠后按固定 6 秒超时判必假红）' }
+    if ($blk -notmatch '\$httpTimeoutSec\s*=\s*6(?![0-9])') { throw '默认超时不是 6 秒（热态基线口径被改了）' }
+    if ($blk -notmatch '\$httpTimeoutSec\s*=\s*15(?![0-9])') { throw '唤醒窗口内没把超时放宽到 15 秒' }
+    if ($blk -notmatch '\$awakeAge\s+-le\s+900') { throw '超时放宽没有 900 秒边界（常开 = 真假死也不超时）' }
+    if ($blk -notmatch '-TimeoutSec\s+\$httpTimeoutSec\b') { throw 'Invoke-WebRequest 没接有效超时（算了不用）' }
+    if ($blk -match '-TimeoutSec\s+6\b') { throw '段里还留着写死的 -TimeoutSec 6（改漏了）' }
+    if ($blk.IndexOf('$agentAlive') -lt 0) { throw '失败宽限没要求「代理进程在」（进程死了也照放）' }
+    if ($blk -notmatch '\$hbFresh\s+-or\s+\$hbSlept') { throw '失败宽限没要求心跳有证据（无证据也放过 = 真假死被吞）' }
+    if ($blk.IndexOf('Bad ("GET $ep 失败：') -lt 0) { throw 'HTTP 失败的真 FAIL 路径没了（宽限常开 = 真故障没人管）' }
+
+    # ---- 活体：整段取到沙箱里跑 ----
+    $tmp = Join-Path $env:TEMP ('dsh_verifyhttp_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    [void](New-Item -ItemType Directory -Path $tmp -Force)
+    $out = Join-Path $tmp 'calls.txt'
+    try {
+        $head = @'
+$ErrorActionPreference = 'SilentlyContinue'
+$AgentPort = 17433
+$awakeAge = [int]$global:__awake
+$agentAlive = [bool]$global:__alive
+$hbFresh = [bool]$global:__hbf
+$hbSlept = [bool]$global:__hbs
+function Ok([string]$m)   { [IO.File]::AppendAllText('__OUT__', 'OK|' + $m + "`n") }
+function Bad([string]$m)  { [IO.File]::AppendAllText('__OUT__', 'BAD|' + $m + "`n") }
+function Info([string]$m) { [IO.File]::AppendAllText('__OUT__', 'INFO|' + $m + "`n") }
+function Invoke-WebRequest {
+    param([string]$Uri, [int]$TimeoutSec, [switch]$UseBasicParsing)
+    [IO.File]::AppendAllText('__OUT__', 'CALL|' + $TimeoutSec + '|' + $Uri + "`n")
+    if ($global:__fail -and $Uri.EndsWith($global:__fail)) { throw '操作已超时。' }
+    return [pscustomobject]@{ StatusCode = 200; Content = 'window.__X="ok";' }
+}
+'@ -replace '__OUT__', $out
+        $runner = [scriptblock]::Create($head + "`n" + $blkRaw)
+
+        $forms = @(
+            @{ tag = 'normal';  awake = 99999; alive = $true;  hbf = $true;  hbs = $false; fail = '';          wantBad = $false; wantTo = '6' },
+            @{ tag = 'woke';    awake = 40;    alive = $true;  hbf = $false; hbs = $true;  fail = '/state.js'; wantBad = $false; wantTo = '15' },
+            @{ tag = 'fresh';   awake = 899;   alive = $true;  hbf = $true;  hbs = $false; fail = '/log.js';   wantBad = $false; wantTo = '15' },
+            @{ tag = 'noevid';  awake = 40;    alive = $true;  hbf = $false; hbs = $false; fail = '/state.js'; wantBad = $true;  wantTo = '15' },
+            @{ tag = 'dead';    awake = 40;    alive = $false; hbf = $true;  hbs = $false; fail = '/state.js'; wantBad = $true;  wantTo = '15' },
+            @{ tag = 'expired'; awake = 5000;  alive = $true;  hbf = $true;  hbs = $true;  fail = '/state.js'; wantBad = $true;  wantTo = '6' },
+            @{ tag = 'noawake'; awake = -1;    alive = $true;  hbf = $true;  hbs = $true;  fail = '/state.js'; wantBad = $true;  wantTo = '6' }
+        )
+        foreach ($f in $forms) {
+            [IO.File]::WriteAllText($out, '')
+            $global:__awake = $f.awake
+            $global:__alive = $f.alive
+            $global:__hbf = $f.hbf
+            $global:__hbs = $f.hbs
+            $global:__fail = $f.fail
+            & $runner
+            $txt = ''
+            try { $txt = [IO.File]::ReadAllText($out) } catch { }
+            $bad = @([regex]::Matches($txt, '(?m)^BAD\|.*$'))
+            $calls = @([regex]::Matches($txt, '(?m)^CALL\|\d+\|'))
+            if ($calls.Count -ne 7) { throw ('「' + $f.tag + '」应该逐条试 7 个接口，实际 ' + $calls.Count + ' 次：' + $txt) }
+            if ($txt -notmatch ('(?m)^CALL\|' + $f.wantTo + '\|')) { throw ('「' + $f.tag + '」用的超时不是 ' + $f.wantTo + ' 秒：' + $txt) }
+            if ($f.wantBad) {
+                if ($bad.Count -eq 0) { throw ('「' + $f.tag + '」该判失败却被宽限吞了：' + $txt) }
+            } else {
+                if ($bad.Count -gt 0) { throw ('「' + $f.tag + '」不该报失败：' + $txt) }
+            }
+            if ($f.tag -eq 'woke' -and $txt -notmatch '唤醒窗口内超时') { throw ('真超时被放过但没说清原因：' + $txt) }
+        }
+    } finally {
+        try { [System.IO.Directory]::Delete($tmp, $true) } catch { }
+    }
+
+    '唤醒窗口内单条超时 6→15 秒；真超时只在「刚醒 ≤900 秒 + 进程在 + 心跳有证据」时降为 info；醒够久 / 进程已死 / 无心跳证据 / 拿不到唤醒事件照旧红（静态 9 条 + 沙箱七形态）'
+} -Hint '症状：从睡眠唤醒后十几秒内跑 verify.ps1，报「GET /state.js 失败：操作已超时」，而 dsh-agent.log 同一时刻记的是第一次请求 6516~12078ms —— 冷 I/O 未预热，不是代理没监听'
+
+Test-Case RES-039 '健壮' 'ensure-all 守卫段拉起复核改比 mtime 前进（时钟跳一下不再把已拉起的守卫记成 start FAILED）' low {
+    # 2026-12-20：守卫段（patch B）拉起 SessionGuard 之后用「$a2 = now - mtime < 10 秒」确认，
+    # 这是单次年龄阈值 —— 系统时钟一旦往前跳（>10 秒，比如唤醒后 NTP 步进 / 校时），
+    # 新守卫明明刚写了心跳也会算出 >10 秒，日志写成「SessionGuard start FAILED … no fresh heartbeat in 8s」，
+    # 于是 ensure-all 每 2 分钟再拉一次（守卫有单实例互斥体不会多开，但日志每轮一条、真失败反而被噪音埋住）。
+    # 判据改成比文件 mtime 前进（先存 $gMtime0 = LastWriteTimeUtc，复核只看它有没有变大），与 RES-020 同一口径。
+    $root = Get-DshRoot
+    $ensRaw = Read-Raw (Join-Path $root 'drawer\ensure-all.ps1')
+    $gS = $ensRaw.IndexOf('# >>> SessionGuard patch B >>>')
+    $gE = $ensRaw.IndexOf('# <<< SessionGuard patch B <<<')
+    if ($gS -lt 0 -or $gE -le $gS) { throw 'ensure-all 里找不到游戏守卫自愈段（patch B）' }
+    $gSegRaw = $ensRaw.Substring($gS, $gE - $gS)
+    $gSeg = (($gSegRaw -split "`r?`n") | Where-Object { $_.TrimStart() -notlike '#*' }) -join "`n"
+
+    # ---- 静态：形状对不对 ----
+    if ($gSeg.IndexOf('LastWriteTimeUtc -gt $gMtime0') -lt 0) { throw '守卫段拉起复核不是比 mtime 前进（$a2 单次年龄阈值会受时钟跳动影响）' }
+    if ($gSeg -match '\$a2\s*-lt\s*10') { throw '守卫段还留着 $a2 -lt 10 的单次年龄阈值（改漏了）' }
+    $iCap = $gSeg.IndexOf('$gMtime0 = (Get-Item -LiteralPath $guardBeatF).LastWriteTimeUtc')
+    $iStart = $gSeg.IndexOf('[void][System.Diagnostics.Process]::Start($psi)')
+    if ($iCap -lt 0 -or $iStart -lt 0 -or $iCap -gt $iStart) { throw '$gMtime0 没在拉起守卫之前记下来（起点比完没意义）' }
+    if ($gSeg.IndexOf('LastWriteTimeUtc -gt $gMtime0') -gt $gSeg.IndexOf('$up = $true')) { throw '比 mtime 写在置 $up 之后（等于没判）' }
+    if ($gSeg -notmatch 'start FAILED') { throw '守卫拉起的真失败路径（start FAILED）被删了' }
+
+    # ---- 活体：整段取到沙箱里跑，Start 换成桩（只验拉起后的复核判据） ----
+    $tmp = Join-Path $env:TEMP ('dsh_guardconf_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    $guardDir = Join-Path $tmp 'SessionGuard'
+    [void](New-Item -ItemType Directory -Path $guardDir -Force)
+    $guardExe = Join-Path $guardDir 'SessionGuard.exe'
+    [IO.File]::WriteAllText($guardExe, '')
+    $hbF = Join-Path $guardDir 'guard-heartbeat.txt'
+    $out = Join-Path $tmp 'calls.txt'
+    try {
+        $head = @'
+$ErrorActionPreference = 'SilentlyContinue'
+$appDir = '__SAND__'
+$global:__hbFile = '__HB__'
+function Log([string]$m) { [IO.File]::AppendAllText('__OUT__', $m + "`n") }
+function Get-Process { param([string[]]$Name, [int[]]$Id, $ErrorAction) return @() }
+function Test-PredatesWake { return $false }
+function Get-ResumeAgeSec { return 30 }
+$global:__onStartHook = {
+    if ($global:__hbMode -eq 'fresh') {
+        [IO.File]::WriteAllText($global:__hbFile, 'beat')
+    } elseif ($global:__hbMode -eq 'jump') {
+        [IO.File]::WriteAllText($global:__hbFile, 'beat')
+        (Get-Item -LiteralPath $global:__hbFile).LastWriteTime = (Get-Date).AddSeconds(-60)
+    }
+}
+'@ -replace '__SAND__', $tmp -replace '__OUT__', $out -replace '__HB__', $hbF
+
+        $gSegSbx = $gSegRaw.Replace('Join-Path $env:LOCALAPPDATA ''SessionGuard\SessionGuard.exe''', ('''' + $guardExe + ''''))
+        if ($gSegSbx -notmatch [regex]::Escape($guardExe)) { throw '守卫段没换到沙箱路径（这段改写过，用例得跟着调）' }
+        $gSegSbx = $gSegSbx.Replace('[void][System.Diagnostics.Process]::Start($psi)', '& $global:__onStartHook')
+        if ($gSegSbx -notmatch '__onStartHook') { throw '守卫段的 Start 没被桩替换（拉起代码改动过，用例得跟着调）' }
+        $gSegSbx = $gSegSbx.Replace('-lt 8000', '-lt 1500').Replace('Start-Sleep -Milliseconds 300', 'Start-Sleep -Milliseconds 100')
+        $runner = [scriptblock]::Create($head + "`n" + $gSegSbx)
+
+        $forms = @(
+            @{ tag = 'fresh';   mode = 'fresh'; wantOk = $true  },
+            @{ tag = 'jump';    mode = 'jump';  wantOk = $true  },
+            @{ tag = 'noWrite'; mode = 'none';  wantOk = $false }
+        )
+        foreach ($f in $forms) {
+            [IO.File]::WriteAllText($out, '')
+            [IO.File]::WriteAllText($hbF, 'old')
+            (Get-Item -LiteralPath $hbF).LastWriteTime = (Get-Date).AddSeconds(-3000)
+            $global:__hbMode = $f.mode
+            & $runner
+            $txt = ''
+            try { $txt = [IO.File]::ReadAllText($out) } catch { }
+            if ($f.wantOk) {
+                if ($txt -notmatch 'SessionGuard restarted \(.*\), heartbeat ok') { throw ('「' + $f.tag + '」新守卫写了心跳（mtime 前进）却被记成失败：' + $txt) }
+                if ($txt -match 'start FAILED') { throw ('「' + $f.tag + '」同时出现 start FAILED：' + $txt) }
+            } else {
+                if ($txt -notmatch 'SessionGuard start FAILED') { throw ('「' + $f.tag + '」心跳文件没人写过却没判失败：' + $txt) }
+                if ($txt -match 'heartbeat ok') { throw ('「' + $f.tag + '」没写心跳却报 heartbeat ok：' + $txt) }
+            }
+        }
+    } finally {
+        try { [System.IO.Directory]::Delete($tmp, $true) } catch { }
+    }
+
+    '新守卫写了心跳（mtime 前进）→ 报心跳 ok，即使墙钟跳了 60 秒（年龄 >10s）也一样；心跳没人写 → 照旧判 start FAILED（静态 + 沙箱三形态）'
+} -Hint '症状：ensure-all.log 里 SessionGuard 每隔 2 分钟一条 start FAILED … no fresh heartbeat in 8s，而守卫进程其实一直在跑（单实例互斥体挡掉了重复拉起）'

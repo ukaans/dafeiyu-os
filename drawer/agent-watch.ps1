@@ -33,7 +33,7 @@ function Watch-Log([string]$msg) {
     $line = (Get-Date).ToString('MM-dd HH:mm:ss') + '  ' + $msg
     try {
         if ((Test-Path $logFile) -and ((Get-Item $logFile).Length -gt 256KB)) {
-            [System.IO.File]::WriteAllText($logFile, '')
+            try { Move-Item -LiteralPath $logFile -Destination ($logFile + '.1') -Force -ErrorAction Stop } catch { }
         }
         [System.IO.File]::AppendAllText($logFile, $line + "`r`n", (New-Object System.Text.UTF8Encoding($false)))
     } catch { }
@@ -72,12 +72,42 @@ function Test-PortOpen([int]$p, [int]$ms) {
     } catch { return $false } finally { try { $c.Close() } catch { } }
 }
 
+function Get-AwakeAgeSec {
+    # 距上一次「从睡眠 / 休眠恢复」过了多少秒；-1 = 查不到（无事件日志权限 / 这台机器从没睡过）。
+    # 与 ensure-all.ps1 的 Get-ResumeAgeSec 同一条判据、同一组来源（Power-Troubleshooter Id=1 /
+    # Kernel-Power Id=107 取较新者）：LastBootUpTime 只记开机、不记唤醒 —— 2026-12-10 实测
+    # 12-06 21:02 开机、12-10 21:37:23 从睡眠恢复（一觉 22.3 小时），此时「开机多久」已经是 4 天。
+    # 只在「看起来不健康」时才调用：Get-WinEvent 要走几百毫秒，不能每轮都查。
+    $now = Get-Date
+    $t = $null
+    try {
+        $e1 = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Power-Troubleshooter'; Id = 1 } -MaxEvents 3 -ErrorAction Stop | Sort-Object TimeCreated -Descending)
+        if ($e1.Count -gt 0 -and $e1[0].TimeCreated) { $t = $e1[0].TimeCreated }
+    } catch { }
+    try {
+        $e2 = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Kernel-Power'; Id = 107 } -MaxEvents 3 -ErrorAction Stop | Sort-Object TimeCreated -Descending)
+        if ($e2.Count -gt 0 -and $e2[0].TimeCreated) { if (-not $t -or $e2[0].TimeCreated -gt $t) { $t = $e2[0].TimeCreated } }
+    } catch { }
+    if (-not $t) { return -1 }
+    $sec = [int]($now - $t).TotalSeconds
+    if ($sec -lt 0) { return 0 }
+    return $sec
+}
+
 # 刚拉起的代理给多久宽限（秒）。机器满载时冷启动要十几秒（2026-11-14 21:36 实测单请求
 # /state.js 15s、/rect.gif 15.5s），原来的「fails≥2 就杀」会把 9 秒前刚起来、还没绑端口的
 # 进程杀掉 —— 重启被自己打断，日志里就是一连串 restart FAILED。
 $graceAfterStartSec = 45
 $script:lastStartPid = 0
 $script:lastStartTick = 0
+
+# 睡眠唤醒后的宽限（秒）。看门狗是整条自愈链里最后一个「唤醒后还会白杀组件」的地方：
+# ensure-all 的采样段在 2026-12-07 加了唤醒档、verify.ps1 同一时刻改成看「清醒时长」，
+# 而真正会 taskkill 代理的只有这里 —— 它 5 秒一轮、连输两次就杀，唤醒后第一轮检查常常
+# 早于代理进程被调度（就算代理心跳 250ms 一刷，也得先拿到 CPU 才写得进去）。
+$script:wakeGraceSec = 60
+# 一轮「Start-Sleep 1 秒」实际跨了多久 = 机器睡了多久。计数器不能带过这条时间线（见循环里那段）。
+$script:sleepGapSec = 120
 
 function Start-Agent {
     # 用 CreateProcess(CREATE_NO_WINDOW) 拉起：PowerShell 立刻返回，也不会有控制台窗口。
@@ -145,8 +175,24 @@ function Invoke-LaunchQueue {
 
 $fails = 0
 $tick = 0
+$lastTickWall = Get-Date
 while ($true) {
     Start-Sleep -Seconds 1
+    # 「睡 1 秒」实际跨了几小时 = 机器睡过去了。这一轮的左端点是上一轮末尾，跨过睡眠时那个
+    # 点落在睡前 —— 计数器（$fails）不能带过这条时间线：睡前若刚好读到一次不健康（fails=1），
+    # 醒来第一轮就是 fails=2，当场 taskkill，而那只代理只是心跳被冻在睡前。与 wxmon 2026-12-09
+    # 修掉的「只看得见等待期、看不见开工期」是同一个盲区，只是这次盲区在「计数器」上。
+    # 正常一轮是 1 秒，120 秒足够宽。
+    $nowWall = Get-Date
+    $gapSec = [int]($nowWall - $lastTickWall).TotalSeconds
+    $prevWall = $lastTickWall
+    $lastTickWall = $nowWall
+    if ($gapSec -gt $script:sleepGapSec) {
+        $fails = 0
+        $script:lastStartPid = 0
+        $script:lastStartTick = 0
+        Watch-Log ('watch: slept ' + $gapSec + 's since ' + $prevWall.ToString('MM-dd HH:mm:ss') + ', counters reset')
+    }
     $tick++
     Invoke-LaunchQueue
     if (($tick % $IntervalSec) -ne 0) { continue }
@@ -156,6 +202,22 @@ while ($true) {
     if ($pid2 -gt 0) { $alive = [bool](Get-Process -Id $pid2 -ErrorAction SilentlyContinue) }
     $hb = Test-HbFresh
     $portOk = Test-PortOpen $Port 400
+
+    # 唤醒宽限：心跳必然停在睡前那一刻 —— 那不是「代理卡了」，是时间线断了。只有同时满足
+    # ①刚醒不到 60 秒 ②心跳文件的时间戳真的早于醒来那一刻（⇒ 它必然写在睡前）才放过；
+    # 醒来之后才写的心跳还判过期，那就是真卡了，照旧往下判死。没有心跳文件时不给宽限（无证据）。
+    if ($alive -and (-not $hb)) {
+        $awakeAge = Get-AwakeAgeSec
+        if (($awakeAge -ge 0) -and ($awakeAge -lt $script:wakeGraceSec)) {
+            $hbAge = -1
+            try { if (Test-Path $agentHbFile) { $hbAge = [int]((Get-Date) - (Get-Item $agentHbFile).LastWriteTime).TotalSeconds } } catch { }
+            if (($hbAge -ge 0) -and ($hbAge -gt $awakeAge)) {
+                Watch-Log ('watch: hb ' + $hbAge + 's predates the wake (awake ' + $awakeAge + 's) - left alone')
+                $fails = 0
+                continue
+            }
+        }
+    }
 
     if ($alive -and $hb -and $portOk) {
         if ($fails -ge 2) { Watch-Log 'watch: agent healthy again' }

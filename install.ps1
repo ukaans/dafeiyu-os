@@ -170,6 +170,38 @@ if ($DryRun) {
     }
 }
 
+Step "归一计划任务的调度设置"
+# schtasks /create 的默认值是「只在交流电下启动、切到电池就停、错过的轮次不补」。
+# 2026-12-08 实测本机（笔记本，Win32_Battery 有电池）：`DesktopPage Ensure` 是
+# DisallowStartIfOnBatteries=True / StopIfGoingOnBatteries=True / StartWhenAvailable=False，
+# 而同一份脚本建的 `DesktopPage Autostart` 三个值都是反的 —— 默认值会随创建方式漂。
+# 后果很静：兜底巡检是整条自愈链唯一的定时驱动，一拔电源它就再也不启动，
+# 抽屉 / 代理 / 看门狗 / 两个采样 / 滚轮桥 / dock 宿主 / 守卫全都没人补，而 verify.ps1 只会说「已注册」。
+if ($DryRun) {
+    Say ("  [dry] Set-ScheduledTask 归一调度：" + $taskName + " / " + $ensureTaskName)
+} elseif ($SkipTask) {
+    Say "  已跳过（-SkipTask）"
+} else {
+    $taskSettings = $null
+    try {
+        $taskSettings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew
+    } catch {
+        Warn ("  生成调度设置失败（系统太老？）：" + $_.Exception.Message)
+    }
+    if ($taskSettings) {
+        foreach ($tn in @($taskName, $ensureTaskName)) {
+            if (-not (Get-ScheduledTask -TaskName $tn -ErrorAction SilentlyContinue)) { continue }
+            try {
+                Set-ScheduledTask -TaskName $tn -Settings $taskSettings -ErrorAction Stop | Out-Null
+                Say ("  调度设置已归一：" + $tn + "（电池也启动 / 错过补跑 / 切电池不停）")
+            } catch {
+                Warn ("  调度设置归一失败：" + $tn + " —— " + $_.Exception.Message)
+                Warn ("    手动：" + "Set-ScheduledTask -TaskName '" + $tn + "' -Settings (New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries)")
+            }
+        }
+    }
+}
+
 Step "立即启动"
 if ($DryRun) {
     Say ("  [dry] wscript.exe " + $vbs)

@@ -28,7 +28,7 @@ function Log([string]$msg) {
     $line = (Get-Date).ToString('MM-dd HH:mm:ss') + '  ' + $msg
     try {
         if ((Test-Path $logFile) -and ((Get-Item $logFile).Length -gt 256KB)) {
-            [System.IO.File]::WriteAllText($logFile, '')
+            try { Move-Item -LiteralPath $logFile -Destination ($logFile + '.1') -Force -ErrorAction Stop } catch { }
         }
         [System.IO.File]::AppendAllText($logFile, $line + "`r`n", (New-Object System.Text.UTF8Encoding($false)))
     } catch { }
@@ -56,6 +56,45 @@ function TestPort([int]$p, [int]$ms) {
         if ($ar.AsyncWaitHandle.WaitOne($ms) -and $c.Connected) { return $true }
         return $false
     } catch { return $false } finally { try { $c.Close() } catch { } }
+}
+
+function Get-ResumeAgeSec {
+    # 距上一次「从睡眠 / 休眠恢复」过了多少秒；-1 = 查不到（没有事件日志权限，或这台机器从没睡过）。
+    # 为什么要单独有这个：LastBootUpTime 只记开机、不记唤醒 —— 2026-12-07 实测 12-06 21:02 开机、
+    # 12-07 13:27:36 从睡眠恢复（Power-Troubleshooter Id=1），此刻「开机多久」已经 59471 秒，而机器
+    # 其实刚醒 9 秒；巡检就在这 9 秒里把 wxmon 杀了（心跳 54746 秒 = 它睡了多久）。两个来源取更新的
+    # 那个：Power-Troubleshooter Id=1（睡眠唤醒）/ Kernel-Power Id=107（恢复）。
+    $now = Get-Date
+    $t = $null
+    try {
+        $e1 = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Power-Troubleshooter'; Id = 1 } -MaxEvents 3 -ErrorAction Stop | Sort-Object TimeCreated -Descending)
+        if ($e1.Count -gt 0 -and $e1[0].TimeCreated) { $t = $e1[0].TimeCreated }
+    } catch { }
+    try {
+        $e2 = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Kernel-Power'; Id = 107 } -MaxEvents 3 -ErrorAction Stop | Sort-Object TimeCreated -Descending)
+        if ($e2.Count -gt 0 -and $e2[0].TimeCreated) { if (-not $t -or $e2[0].TimeCreated -gt $t) { $t = $e2[0].TimeCreated } }
+    } catch { }
+    if (-not $t) { return -1 }
+    $sec = [int]($now - $t).TotalSeconds
+    if ($sec -lt 0) { return 0 }
+    return $sec
+}
+
+# 唤醒宽限的统一判据：某个「心跳 / beat」时间戳是不是写在机器上一次醒来之前。
+# 只取可证伪的那一半：年龄比「距上次唤醒」还大 ⇒ 它必然写在醒来之前 ⇒ 不能当作
+# 「这个进程现在不动」的证据。采样段（2026-12-07）、看门狗（2026-12-10）已经各自被
+# 白杀过一次；本文件里剩下的两处杀进程（1b 滚轮桥 / 守卫段）是同一形状。而 2026-12-08
+# 起「DesktopPage Ensure」改成 StartWhenAvailable —— 睡过去的那些轮次会在唤醒那一刻
+# 立刻补跑，正好落在「所有 beat 都还是睡前那份」的窗口里，这条路只会更容易撞上。
+# 窗口 180 秒：桥与守卫都是 5 秒一档的 beat（180 = 36 档余量）；真卡死最多晚 3 分钟
+# 被发现，而白杀一次要赔上滚轮哑几秒 / 反作弊守卫空窗 8 秒 + 一行「hung」的假警报。
+$killWakeGraceSec = 180
+
+function Test-PredatesWake([int]$age, [int]$wakeAge, [int]$graceSec) {
+    if ($age -lt 0) { return $false }
+    if ($wakeAge -lt 0) { return $false }
+    if ($wakeAge -ge $graceSec) { return $false }
+    return ($age -gt $wakeAge)
 }
 
 function StartHidden([string]$exe, [string[]]$argv) {
@@ -191,7 +230,8 @@ if ($guardActive) {
 # 「正确地拉起一个必死的桥」，35 小时没人知道（桥日志零新行）。现在只看桥自己持有的
 # 互斥体 Local\DshWheelBridge（probe 不持有它），再用心跳判卡死：
 #   互斥体不在            → 拉起，并把 stderr 重定向留痕 + 6 秒内复查是否真起来
-#   互斥体在但心跳 >180s  → 卡死，按 pid 文件 T 掉，下一轮重拉
+#   互斥体在但心跳 >180s  → 卡死，按 pid 文件 T 掉、当场重拉
+#                           （心跳停在睡前那份 = 机器在睡，不是桥卡死 → 只记一行放过，见 Test-PredatesWake）
 $bridgeScript = Join-Path $appDir 'wheel-bridge.ps1'
 $bridgeErr    = Join-Path $appDir 'wheel-bridge-launch.err'
 $bridgeBoot   = Join-Path $appDir 'wheel-bridge-boot.log'
@@ -204,14 +244,21 @@ if (Test-Path $bridgeScript) {
     # 不把恢复留给下一轮（下一次 ensure 最多要等 2 分钟，这段时间滚轮是哑的 —— 2026-11-14 实测）。
     $needStart = -not (Test-Mutex 'Local\DshWheelBridge')
     if (-not $needStart -and $ageBeat -gt 180) {
-        $bp = ReadPid $bridgePidF
-        if ($bp -gt 0 -and (ProcAlive $bp)) {
-            & taskkill.exe /PID $bp /T /F 2>&1 | Out-Null
-            Log ('ensure: wheel-bridge hung (no beat ' + $ageBeat + 's), killed pid=' + $bp)
+        # 睡眠唤醒：beat 停在睡前那一刻。年龄比「距上次唤醒」还大 ⇒ 它写在醒来之前，
+        # 不能当「桥卡死」的证据（原来这里直接 kill，日志还会写「hung」—— 其实机器在睡）。
+        $bridgeWake = Get-ResumeAgeSec
+        if (Test-PredatesWake $ageBeat $bridgeWake $killWakeGraceSec) {
+            Log ('ensure: wheel-bridge beat ' + $ageBeat + 's predates the wake (' + $bridgeWake + 's ago) - left alone')
         } else {
-            Log ('ensure: wheel-bridge hung (no beat ' + $ageBeat + 's) but pid file missing/stale')
+            $bp = ReadPid $bridgePidF
+            if ($bp -gt 0 -and (ProcAlive $bp)) {
+                & taskkill.exe /PID $bp /T /F 2>&1 | Out-Null
+                Log ('ensure: wheel-bridge hung (no beat ' + $ageBeat + 's), killed pid=' + $bp)
+            } else {
+                Log ('ensure: wheel-bridge hung (no beat ' + $ageBeat + 's) but pid file missing/stale')
+            }
+            $needStart = $true
         }
-        $needStart = $true
     }
     if ($needStart) {
         $bootBefore = 0
@@ -311,33 +358,75 @@ $samplers = @(
     @{ name = 'wxmon'; script = (Join-Path $appDir 'wxmon.ps1'); pidF = (Join-Path $appDir 'wxmon.pid'); hbF = (Join-Path $appDir 'wxmon.hb'); maxAge = 900 },
     @{ name = 'hwmon'; script = (Join-Path $appDir 'hwmon.ps1'); pidF = (Join-Path $appDir 'hwmon.pid'); hbF = (Join-Path $appDir 'hwmon.hb'); maxAge = 180 }
 )
+# 唤醒年龄只在「有采样进程看起来卡死」时才去查（Get-WinEvent 要几百毫秒，不能每轮都查）。
+$spWakeAge = -1
+$spWakeAgeDone = $false
 foreach ($sp in $samplers) {
     if (-not (Test-Path $sp.script)) { continue }
     $spPid = ReadPid $sp.pidF
     $spAge = -1
-    if (Test-Path $sp.hbF) { $spAge = [int]((Get-Date) - (Get-Item $sp.hbF).LastWriteTime).TotalSeconds }
+    $spMtime = $null
+    if (Test-Path $sp.hbF) {
+        $spHbItem = Get-Item $sp.hbF
+        $spAge = [int]((Get-Date) - $spHbItem.LastWriteTime).TotalSeconds
+        $spMtime = $spHbItem.LastWriteTimeUtc
+    }
     $spArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', ('"' + $sp.script + '"'))
     if (-not (ProcAlive $spPid)) {
         StartHidden 'powershell.exe' $spArgs
         Log ('ensure: ' + $sp.name + ' missing (pid=' + $spPid + '), started')
     } elseif ($spAge -gt $sp.maxAge) {
-        # 心跳老了先复核再杀：机器刚从睡眠恢复时心跳本来就是旧的（写不出来），而 wxmon 一轮
-        # 300s —— 只看一次 mtime 会在唤醒后的窗口里误杀一个正在跑的采样进程（2026-11-25 的
-        # 「睡眠冻结计时」就是这么来的）。2 秒内 mtime 前进了 = 它还在转，记一行就放走。
-        $recheck = -1
-        for ($i = 0; $i -lt 3; $i++) {
-            Start-Sleep -Milliseconds 700
-            if (-not (Test-Path $sp.hbF)) { break }
-            $recheck = [int]((Get-Date) - (Get-Item $sp.hbF).LastWriteTime).TotalSeconds
-            if ($recheck -lt $spAge) { break }
+        # 心跳比进程本身还老 = 那份心跳是上一次开机 / 上一个实例留下的，不能算「这个进程不动」。
+        # 2026-12-05 12:21 实测：机器 12:20:09 开机，start-all 12:21:03 拉起 hwmon（pid 9296），
+        # 巡检 12:21:07 读到的是上一次开机留下的 hwmon.hb（age 42850s），复核 2.1 秒没等到刷新
+        # 就把这个刚起 4 秒的正常进程杀了重拉 —— hwmon.log 里 08 秒内连着两条 start。
+        # 判据只用「可证伪」的那一半：心跳比进程活得还久，就必然不是它写的。300 秒口径与
+        # verify.ps1 的「刚起 300 秒内只记 info」一致；进程本身够老时照旧复核 + 杀。
+        # 第二档（2026-12-07）：睡眠唤醒。机器睡多久，心跳就停多久 —— 唤醒后 5 秒内采样进程就会进下一轮，
+        # 但那一轮要先把定位 / 天气跑完（本机实测系统定位 + 两家反查 + IP 全失手 40 秒以上），这段窗口里
+        # 巡检读到的还是「睡前那份」心跳。判据同样只用可证伪的那一半：心跳的年龄比「距上次唤醒」还大
+        # ⇒ 它必然写在机器醒来之前 ⇒ 不能当作「这个进程现在不动」的证据。600 秒窗口：唤醒后 5 秒就进
+        # 下一轮，600 秒是它的百倍余量；真卡死最多晚 10 分钟被发现（ensure 每 2 分钟一轮，共 5 轮），
+        # 而白杀一次的代价是面板空窗 + 白跑一遍定位（2026-12-07 13:27:45 实测就是这么白杀的）。
+        if (-not $spWakeAgeDone) { $spWakeAge = Get-ResumeAgeSec; $spWakeAgeDone = $true }
+        $spWoke = ($spWakeAge -ge 0 -and $spWakeAge -lt 600 -and $spAge -gt $spWakeAge)
+        if ($spWoke) {
+            Log ('ensure: ' + $sp.name + ' heartbeat ' + $spAge + 's predates the wake (' + $spWakeAge + 's ago) - left alone')
+            continue
         }
-        if ($recheck -ge 0 -and $recheck -lt $spAge) {
-            Log ('ensure: ' + $sp.name + ' heartbeat refreshed (' + $spAge + 's -> ' + $recheck + 's), left alone')
+        $spPidAge = -1
+        try {
+            $spProc = Get-Process -Id $spPid -ErrorAction Stop
+            if ($spProc) { $spPidAge = [int]((Get-Date) - $spProc.StartTime).TotalSeconds }
+        } catch { $spPidAge = -1 }
+        $spFromPrev = ($spPidAge -ge 0 -and $spPidAge -lt 300 -and $spAge -gt $spPidAge)
+        if ($spFromPrev) {
+            Log ('ensure: ' + $sp.name + ' just started (pid=' + $spPid + ' age=' + $spPidAge + 's), heartbeat ' + $spAge + 's predates it - left alone')
         } else {
-            & taskkill.exe /PID $spPid /T /F 2>&1 | Out-Null
-            Start-Sleep -Milliseconds 300
-            StartHidden 'powershell.exe' $spArgs
-            Log ('ensure: ' + $sp.name + ' hung (no heartbeat ' + $spAge + 's), killed pid=' + $spPid + ', restarted')
+            # 心跳老了先复核再杀：机器刚从睡眠恢复时心跳本来就是旧的（写不出来），而 wxmon 一轮
+            # 300s —— 只看一次 mtime 会在唤醒后的窗口里误杀一个正在跑的采样进程（2026-11-25 的
+            # 「睡眠冻结计时」就是这么来的）。2 秒内 mtime 前进了 = 它还在转，记一行就放走。
+            # 判据必须是「文件 mtime 真的前进了」（直接比 LastWriteTimeUtc），不能比两次各自算出来
+            # 的年龄：2026-12-19 唤醒后 w32time 把系统时钟往回拨了 5.2 秒（Kernel-General 1 记
+            # -5222 ms），文件一个字节都没动，$recheck -lt $spAge 照样成立 —— 真卡死的采样进程被
+            # 当成 refreshed 放走（RES-020 沙箱形态二当场报红）。
+            $recheck = -1
+            $refreshed = $false
+            for ($i = 0; $i -lt 3; $i++) {
+                Start-Sleep -Milliseconds 700
+                if (-not (Test-Path $sp.hbF)) { break }
+                $hbNow = Get-Item $sp.hbF
+                $recheck = [int]((Get-Date) - $hbNow.LastWriteTime).TotalSeconds
+                if ($spMtime -and $hbNow.LastWriteTimeUtc -gt $spMtime) { $refreshed = $true; break }
+            }
+            if ($refreshed) {
+                Log ('ensure: ' + $sp.name + ' heartbeat refreshed (' + $spAge + 's -> ' + $recheck + 's), left alone')
+            } else {
+                & taskkill.exe /PID $spPid /T /F 2>&1 | Out-Null
+                Start-Sleep -Milliseconds 300
+                StartHidden 'powershell.exe' $spArgs
+                Log ('ensure: ' + $sp.name + ' hung (no heartbeat ' + $spAge + 's), killed pid=' + $spPid + ', restarted')
+            }
         }
     }
 }
@@ -393,7 +482,8 @@ if (Test-Path $dockHostScript) {
     }
 }
 # >>> SessionGuard patch B >>>
-# 游戏守卫自愈：进程不在、或心跳超过 60s（睡眠/卡死），就杀掉重拉。
+# 游戏守卫自愈：进程不在、或心跳超过 60s（真卡死），就杀掉重拉；心跳停在睡前那份
+# （睡眠唤醒）不算卡死，只记一行放过 —— 唤醒后它几百毫秒内就会自己刷回来。
 # 守卫自己有单实例互斥体（Local\SessionGuard.SingleInstance），重复启动只留一个，所以这里
 # 宁可多拉一次也不放过假死。心跳由守卫每 5s 写一次；进程名固定 SessionGuard。
 $guardExe = Join-Path $env:LOCALAPPDATA 'SessionGuard\SessionGuard.exe'
@@ -411,16 +501,29 @@ if (Test-Path -LiteralPath $guardExe) {
     $why = ''
     if ($guardProcs.Count -eq 0) { $restart = $true; $why = 'process missing' }
     elseif ($guardAge -gt 60) {
-        foreach ($gp in $guardProcs) {
-            try {
-                if ($gp.Path -ieq $guardExe) { Stop-Process -Id $gp.Id -Force -ErrorAction SilentlyContinue }
-            } catch { }
+        # 守卫每 5 秒刷一次心跳，机器睡多久它就停多久 —— 唤醒后几百毫秒内就会刷回来。
+        # 年龄比「距上次唤醒」还大 ⇒ 必然写在醒来之前 ⇒ 不是「守卫卡死」（与滚轮桥同一判据）。
+        $guardWake = Get-ResumeAgeSec
+        if (Test-PredatesWake $guardAge $guardWake $killWakeGraceSec) {
+            Log ('ensure: SessionGuard heartbeat ' + $guardAge + 's predates the wake (' + $guardWake + 's ago) - left alone')
+        } else {
+            foreach ($gp in $guardProcs) {
+                try {
+                    if ($gp.Path -ieq $guardExe) { Stop-Process -Id $gp.Id -Force -ErrorAction SilentlyContinue }
+                } catch { }
+            }
+            Start-Sleep -Milliseconds 400
+            $restart = $true
+            $why = 'heartbeat stale ' + $guardAge + 's'
         }
-        Start-Sleep -Milliseconds 400
-        $restart = $true
-        $why = 'heartbeat stale ' + $guardAge + 's'
     }
     if ($restart) {
+        # 2026-12-20：拉起后的复核改成比心跳文件 mtime 前进，不再用「now - mtime < 10」的单次年龄阈值 ——
+        # 时钟一次跳动（>10 秒，例如醒后 w32time 校正）会把真的写了心跳的新守卫记成 start FAILED。
+        $gMtime0 = [DateTime]::MinValue
+        try {
+            if (Test-Path -LiteralPath $guardBeatF) { $gMtime0 = (Get-Item -LiteralPath $guardBeatF).LastWriteTimeUtc }
+        } catch { }
         $psi = New-Object System.Diagnostics.ProcessStartInfo
         $psi.FileName = $guardExe
         $psi.WorkingDirectory = $guardDir
@@ -433,8 +536,9 @@ if (Test-Path -LiteralPath $guardExe) {
             while ((([Environment]::TickCount - $t0) -lt 8000)) {
                 Start-Sleep -Milliseconds 300
                 if (Test-Path -LiteralPath $guardBeatF) {
-                    $a2 = ((Get-Date) - (Get-Item -LiteralPath $guardBeatF).LastWriteTime).TotalSeconds
-                    if ($a2 -lt 10) { $up = $true; break }
+                    try {
+                        if ((Get-Item -LiteralPath $guardBeatF).LastWriteTimeUtc -gt $gMtime0) { $up = $true; break }
+                    } catch { }
                 }
             }
         } catch { }

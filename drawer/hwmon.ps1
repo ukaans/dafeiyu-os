@@ -61,6 +61,20 @@ function Write-HwLog([string]$msg) {
         [System.IO.File]::AppendAllText($hwLogFile, $line, (New-Object System.Text.UTF8Encoding($false)))
     } catch { }
 }
+# 心跳写入（2026-12-05 抽出，并在启动那一刻先写一次）：ensure-all 靠「pid 在 + 心跳新鲜」区分
+# 「活着」与「卡在某个调用里」。为什么必须在第一轮采样之前先写一次 —— 2026-12-05 12:21 实测：
+# 机器 12:20:09 开机，start-all 12:21:03 拉起 hwmon（pid 9296），2 分钟巡检 12:21:07 看到的
+# hwmon.hb 还是上一次开机留下的（age 42850s），复核 2.1 秒没等到刷新就把这个刚起 4 秒的正常
+# 进程杀了重拉（hwmon.log 08 秒内连着两条 start）。第一轮要先 Get-CimInstance(Win32_Processor /
+# Win32_OperatingSystem) + CPU 计数器 + nvidia-smi，冷启动要 3~10 秒，这段窗口里心跳只能是
+# 上一辈子那份。先写一次就把这个洞堵死：pid 还在 = 心跳至少有一份，之后每轮刷新。
+# 与 wxmon 的 Write-WxHb（2026-12-02）完全同构，别再退回「只在每轮末尾写」。
+function Write-HwHb {
+    try {
+        [System.IO.File]::WriteAllText($hbFile + '.tmp', ('ts=' + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()), (New-Object System.Text.UTF8Encoding($false)))
+        Move-Item -LiteralPath ($hbFile + '.tmp') -Destination $hbFile -Force
+    } catch { }
+}
 $script:writeErr = ''
 function Write-HwData([string]$js) {
     try {
@@ -84,6 +98,7 @@ $lastFailLog = [datetime]::MinValue
 # 启动即留痕：pid + 这一轮解析到的壁纸目录。没有这行的话，「它到底在往哪个目录写」只能靠猜
 # —— 换过壁纸副本时最容易怀疑的就是这里。
 Write-HwLog ('start pid=' + $PID + ' dir=' + $dir)
+Write-HwHb          # 先写心跳再采第一轮：冷启动 3~10 秒里巡检要能看见「它还活着」
 
 try {
     $proc = Get-CimInstance Win32_Processor | Select-Object -First 1
@@ -186,10 +201,7 @@ while ($true) {
     }
 
     # 心跳：tmp + 原子覆盖（读到空文件会让 ensure-all 判成「刚起来」，与 wxmon.hb 同一套）
-    try {
-        [System.IO.File]::WriteAllText($hbFile + '.tmp', ('ts=' + $ts), (New-Object System.Text.UTF8Encoding($false)))
-        Move-Item -LiteralPath ($hbFile + '.tmp') -Destination $hbFile -Force
-    } catch { }
+    Write-HwHb
 
     Start-Sleep -Seconds $Interval
 }

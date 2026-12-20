@@ -97,6 +97,47 @@ function Get-DshAwake {
     return $script:DshAwakeCache
 }
 
+# ---------------------------------------------------------------- 延迟红线的唤醒宽限
+
+# 为什么（2026-12-13）：机器从长睡里回来，代理进程的页面要重新从休眠文件换回内存，头几分钟
+# 每个 /state.js 都可能是 150ms~12s（真机：12-12 22:53:36 唤醒、22:53:50 那次 11875ms；
+# 12-13 11:32:21 唤醒、11:32:32 那次 6922ms，11:32:56 还有一条 9484ms）。那不是代理里有
+# 同步慢调用，是整机冷 I/O —— 与 §8-47/50/51/52 同一族的「判据不认识刚醒」。
+# 所以红线本身不动（200ms 不动，超了就是超了），只在**机器醒着还不到 900 秒**时把结论降成
+# warn，并把「清醒多久」写进 detail：人一眼看得出这条是被唤醒污染的，不用回去翻代码。
+# 可证伪的那一半：醒满 900 秒还超线 ⇒ 照旧 fail。
+# 2026-12-15：200ms 红线收成单一常量 —— 原来 RUN-004 的分流条件 / 传参、RUN-007 的传参、
+# 本函数的默认值各写了一份 200，改阈值要改四处，漏一处就变成两套口径。
+$script:DshLatencyLimitMs = 200
+$script:DshLatencyGraceSec = 900
+function Get-DshLatencyVerdict([int]$ms, [int]$limit = 0, $awake = 'auto', [string]$what = '/state.js') {
+    if ($limit -le 0) { $limit = $script:DshLatencyLimitMs }
+    if ($ms -le $limit) { return @{ Status = 'ok'; Why = '' } }
+    $aw = $null
+    if ($awake -eq 'auto') { $aw = Get-DshAwake } else { $aw = $awake }
+    $why = ($what + ' ' + $ms + 'ms 超过 ' + $limit + 'ms 红线')
+    if ($aw -and $script:DshLatencyGraceSec -gt 0 -and $aw.Seconds -lt $script:DshLatencyGraceSec) {
+        return @{ Status = 'warn'; Why = ($why + '，但机器刚醒 ' + $aw.Seconds + ' 秒（冷 I/O 未预热）—— 这一段不算抖动') }
+    }
+    return @{ Status = 'fail'; Why = $why }
+}
+# ---------------------------------------------------------------- 测试自己的 HTTP 超时也认「刚醒」
+
+# 为什么（2026-12-16）：测试里的 HTTP 超时是按热态定的（Test-DshApiUp 1200ms、RUN-004 3000ms、
+# RUN-013 的 /log.js 5000ms），而长睡醒来后代理第一次请求要先把页面从休眠文件换回内存 —— 真机实测：
+#   12-14 21:07:23 唤醒 → 第一次 /state.js 6516ms（超过 3000ms 超时，Invoke-DshHttp 直接判失败）
+#   12-16 20:54:20 唤醒 → 20:54:33 /scroll.js 2515ms、20:54:38~50 /state.js 890~1156ms
+# 全量跑时前面几组静态用例能顺手把代理暖起来，平时撞不到；但 `-Case RUN-004` 单独跑在刚醒时
+# 就会假红。在延迟宽限的同一个窗口（DshLatencyGraceSec = 900 秒）里，把有效超时抬到至少
+# 15000ms；醒满 900 秒或拿不到唤醒信息时，一字不改地用调用方给的超时（宽限不常开）。
+$script:DshHttpWakeTimeoutMs = 15000
+function Get-DshHttpTimeoutMs([int]$requested = 3000, $awake = 'auto') {
+    if ($awake -eq 'auto') { $awake = Get-DshAwake }
+    if ($awake -and $script:DshLatencyGraceSec -gt 0 -and $awake.Seconds -lt $script:DshLatencyGraceSec) {
+        if ($requested -lt $script:DshHttpWakeTimeoutMs) { return $script:DshHttpWakeTimeoutMs }
+    }
+    return $requested
+}
 function Read-FirstBytes([string]$path, [int]$n = 4) {
     $fs = [System.IO.File]::Open($path, 'Open', 'Read', 'ReadWrite')
     try {
@@ -149,6 +190,9 @@ function Invoke-DshHttp {
         [int]$TimeoutMs = 3000
     )
     $url = $script:DshHttpBase + $Path
+    # 刚醒时把有效超时抬到 DshHttpWakeTimeoutMs（见上面 Get-DshHttpTimeoutMs）；
+    # 醒够了这就是调用方传进来的 $TimeoutMs，行为与改前一致。
+    $effTimeout = Get-DshHttpTimeoutMs -requested $TimeoutMs
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $out = @{
         Ok = $false; Status = 0; Ms = 0; Bytes = 0
@@ -157,8 +201,8 @@ function Invoke-DshHttp {
     try {
         $req = [System.Net.HttpWebRequest]::Create($url)
         $req.Method = $Method
-        $req.Timeout = $TimeoutMs
-        $req.ReadWriteTimeout = $TimeoutMs
+        $req.Timeout = $effTimeout
+        $req.ReadWriteTimeout = $effTimeout
         $req.Proxy = $null                     # 关键：绕开环境里的代理变量
         $req.KeepAlive = $false
         $req.UserAgent = 'DshTest/1.0'

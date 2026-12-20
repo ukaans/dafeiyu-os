@@ -784,3 +784,128 @@ Test-Case STA-024 '静态' '城市名不跟着语言抖（同一地点沿用旧�
 
     '同一地点沿用旧名（坐标/src 照更新）、换城市照旧跟随、名字没变不记日志；四形态活体验过'
 } -Hint '症状：天气面板的城市名在「北京 / Beijing」之间来回跳，而位置根本没动。wxmon.log 里能看到 `loc: 北京 -> Beijing via ipinfo.io` 与反向那一行'
+
+Test-Case STA-025 '静态' 'Nominatim 连续失败要熔断（不再每 15 分钟白等 6 秒、把日志刷满）' medium {
+    # 2026-12-03 现状：wxmon.log 从 12-01 到 12-03 每 15 分钟一行
+    #   `reverse-geo(nominatim) failed: 操作超时`，一次没成 —— 每轮白等 6 秒（`-TimeoutSec 6`），
+    #   一天 ~96 行同款噪音，把 `weather: fetch failed`（真正的信号）埋在中间。
+    # 第二家 BigDataCloud 一直能接住，所以城市不受影响；亏的只是时间与可读性。
+    # 判据：①失败计数 + 跳过截止时间两个状态；②跳过判断必须在 `Invoke-RestMethod` **之前**
+    #       （写在后面等于照旧白等 6 秒）；③阈值与冷却落在合理区间；④拿到响应必须复位；
+    #       ⑤函数级活体五形态：失败两次不熔断 / 第三次熔断并留痕 / 熔断期内零请求 /
+    #       冷却到点只放一次探测 / 恢复后计数归零且日志退回普通一行。
+    $t = Read-Raw (Join-Path (Get-DshRoot) 'drawer\wxmon.ps1')
+    $grab = {
+        param($code, $fn)
+        $i = $code.IndexOf('function ' + $fn)
+        if ($i -lt 0) { return '' }
+        $j = $code.IndexOf("`nfunction ", $i + 1)
+        if ($j -lt 0) { $j = $code.Length }
+        return $code.Substring($i, $j - $i)
+    }
+    $nom = & $grab $t 'Get-CityFromNominatim'
+    if (-not $nom) { throw '找不到 Get-CityFromNominatim' }
+
+    # 1) 两个状态：失败计数 + 跳过到什么时候
+    if ($nom -notmatch '\$script:nomFails') { throw '没有失败计数（熔断没有判据）' }
+    if ($nom -notmatch '\$script:nomSkipUntil') { throw '没有「跳过到什么时候」（只写开关不记时间，就永远醒不过来）' }
+
+    # 2) 跳过判断必须在请求之前 —— 这是「省下那 6 秒」的唯一位置
+    $iSkip = $nom.IndexOf('if ((Get-Date) -lt $script:nomSkipUntil)')
+    $iReq = $nom.IndexOf('Invoke-RestMethod')
+    if ($iSkip -lt 0) { throw '找不到「熔断中直接返回」的那一行' }
+    if ($iReq -lt 0) { throw '找不到 Invoke-RestMethod' }
+    if ($iSkip -gt $iReq) { throw '熔断判断写在了请求之后（那 6 秒照样白等，等于没熔断）' }
+
+    # 3) 阈值区间：太小一次抖动就停一小时；太大等于没有
+    if ($nom -notmatch 'nomTrip\s*=\s*(\d+)') { throw '没有「连续失败几次算挂」的阈值' }
+    $trip = [int]$Matches[1]
+    if ($trip -lt 2 -or $trip -gt 10) { throw ('熔断阈值 ' + $trip + ' 不在 2~10 之间（太小一次抖动就停，太大等于没有）') }
+    if ($nom -notmatch 'nomCool\s*=\s*(\d+)') { throw '没有冷却时长' }
+    $cool = [int]$Matches[1]
+    if ($cool -lt 10 -or $cool -gt 240) { throw ('冷却 ' + $cool + ' 分钟不在 10~240 之间（太短等于没停，太长网络恢复了也接不回来）') }
+
+    # 4) 拿到响应必须复位（否则服务恢复后要等重启才发现）
+    $iReset = $nom.LastIndexOf('$script:nomFails = 0')
+    if ($iReset -lt $iReq) { throw '拿到响应后没有把失败计数清零（网络恢复了它还停在那儿）' }
+    if ($nom -notmatch 'in a row') { throw '熔断那一行日志没写「连续几次」（事后看不出是抖动还是服务挂了）' }
+    if ($nom -notmatch 'nomFails -ge \$script:nomTrip') { throw '找不到「达到阈值就熔断」的分支' }
+
+    # 活体（函数级）：桩掉 Invoke-RestMethod 数请求次数 —— 熔断的全部价值就在「少发几次请求」，
+    # 纯文本断言看不出「判断写的位置对不对」。
+    $probe = {
+        param($fNom)
+        $logs = New-Object System.Collections.ArrayList
+        $calls = New-Object System.Collections.ArrayList
+        function Write-WxLog([string]$m) { [void]$logs.Add([string]$m) }
+        $script:nomFails = 0
+        $script:nomSkipUntil = [DateTime]::MinValue
+        $script:nomTrip = 3
+        $script:nomCool = 60
+        function Invoke-RestMethod {
+            param($Uri, $TimeoutSec, $Headers)
+            [void]$calls.Add([string]$Uri)
+            throw '操作超时。'
+        }
+        . ([scriptblock]::Create($fNom))
+        # ① 连续两次失败：各发一次请求、各记一行，不许熔断
+        $null = Get-CityFromNominatim 39.9 116.4
+        $n1 = @($calls).Count; $l1 = @($logs).Count
+        $null = Get-CityFromNominatim 39.9 116.4
+        $n2 = @($calls).Count; $l2 = @($logs).Count
+        $trippedEarly = ($script:nomSkipUntil -gt (Get-Date))
+        # ② 第三次失败：熔断，并留痕
+        $null = Get-CityFromNominatim 39.9 116.4
+        $n3 = @($calls).Count; $l3 = @($logs).Count
+        $lastTrip = [string]$logs[$logs.Count - 1]
+        $skipMinutes = ($script:nomSkipUntil - (Get-Date)).TotalMinutes
+        # ③ 熔断期内再调两次：一次请求都不许发、一行日志都不许记
+        $null = Get-CityFromNominatim 39.9 116.4
+        $null = Get-CityFromNominatim 39.9 116.4
+        $n4 = @($calls).Count; $l4 = @($logs).Count
+        # ④ 冷却到点：只放一次探测（又失败 → 重新熔断）
+        $script:nomSkipUntil = (Get-Date).AddMinutes(-1)
+        $null = Get-CityFromNominatim 39.9 116.4
+        $n5 = @($calls).Count
+        # ⑤ 服务恢复：计数归零，下一次失败只记普通一行
+        $script:nomSkipUntil = [DateTime]::MinValue
+        function Invoke-RestMethod {
+            param($Uri, $TimeoutSec, $Headers)
+            [void]$calls.Add([string]$Uri)
+            return [pscustomobject]@{ display_name = '天河区, 广州市, 广东省, 中国' }
+        }
+        $ok = Get-CityFromNominatim 23.19 113.35
+        $resetFails = $script:nomFails
+        function Invoke-RestMethod {
+            param($Uri, $TimeoutSec, $Headers)
+            [void]$calls.Add([string]$Uri)
+            throw 'no route to host'
+        }
+        $logs.Clear()
+        $null = Get-CityFromNominatim 39.9 116.4
+        $after = @($logs)
+        [pscustomobject]@{
+            N1 = $n1; N2 = $n2; N3 = $n3; N4 = $n4; N5 = $n5
+            L1 = $l1; L2 = $l2; L3 = $l3; L4 = $l4
+            TrippedEarly = $trippedEarly; LastTrip = $lastTrip; SkipMinutes = $skipMinutes
+            Ok = $ok; ResetFails = $resetFails; After = $after
+        }
+    }
+    $r = & $probe $nom
+
+    if ($r.N1 -ne 1 -or $r.N2 -ne 2) { throw ('前两次失败应当各发一次请求（实际 N1=' + $r.N1 + ' N2=' + $r.N2 + '）') }
+    if ($r.TrippedEarly) { throw '第一次失败就熔断了（一次抖动停一小时，比白等 6 秒更糟）' }
+    if ($r.N3 -ne 3) { throw ('第三次失败应当照旧发请求（实际 ' + $r.N3 + ' 次）') }
+    if ($r.L3 -ne 3) { throw ('三次失败应当三行日志（实际 ' + $r.L3 + ' 行）') }
+    if ($r.SkipMinutes -lt 50 -or $r.SkipMinutes -gt 70) { throw ('冷却不是 60 分钟量级：' + [math]::Round($r.SkipMinutes, 1)) }
+    if ($r.LastTrip -notmatch 'in a row') { throw ('熔断那行日志没写连续次数：' + $r.LastTrip) }
+    if ($r.N4 -ne $r.N3) { throw ('熔断期内又发了请求（那一轮还是白等超时）：' + $r.N3 + ' -> ' + $r.N4) }
+    if ($r.L4 -ne $r.L3) { throw ('熔断期内还在刷日志（熔断的意义一半是止噪）：' + $r.L3 + ' -> ' + $r.L4) }
+    if ($r.N5 -ne ($r.N3 + 1)) { throw ('冷却到点应当只放一次探测（实际多发了 ' + ($r.N5 - $r.N3) + ' 次）') }
+    if (-not $r.Ok -or $r.Ok -ne '广州') { throw ('服务恢复后没取到城市名：' + $r.Ok) }
+    if ($r.ResetFails -ne 0) { throw ('拿到响应后失败计数没归零：' + $r.ResetFails) }
+    if (@($r.After).Count -ne 1) { throw ('复位后一次失败应当只记一行（实际 ' + @($r.After).Count + ' 行）') }
+    if ($r.After[0] -match 'in a row') { throw ('复位后还在按「连续失败」记日志（说明计数没真的清零）') }
+
+    '三次失败熔断 60 分钟、熔断期零请求零日志、到点只放一次探测、恢复即复位；五形态活体验过'
+} -Hint '症状：wxmon.log 每小时 4 行 `reverse-geo(nominatim) failed: 操作超时`，真正的 `weather: fetch failed` 被埋在中间；每 15 分钟白等 6 秒'

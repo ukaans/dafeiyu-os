@@ -58,6 +58,31 @@ foreach ($tn in @('DesktopPage Autostart','DesktopPage Ensure')) {
         if ($t.State -eq 'Disabled') { Info "$tn 已禁用（不会自启）" } else { Ok "$tn 已注册（$($t.State)）" }
     } else { Info "$tn 不存在（不会开机自启 / 没有兜底巡检）" }
 }
+# 兜底巡检是整条自愈链唯一的定时驱动（抽屉 / 代理 / 看门狗 / 两个采样 / 滚轮桥 / dock 宿主 / 守卫
+# 全靠它补），而 ensure-all 只在「动手」时才写一行日志 —— 它自己停了，屏幕上什么都不会变。
+# 所以这里把「上次真的跑了吗」「拔掉电源会不会停」直接摆出来（2026-12-08）。判红交给 RUN-017；
+# 本段只提示，与上面「任务缺失不算失败」保持一致（有人可能故意禁用）。
+$ensureTask = Get-ScheduledTask -TaskName 'DesktopPage Ensure' -ErrorAction SilentlyContinue
+if ($ensureTask) {
+    $lastTxt = '上次运行：读不到'
+    try {
+        $etInfo = $ensureTask | Get-ScheduledTaskInfo
+        if ($etInfo.LastRunTime -and $etInfo.LastRunTime.Year -gt 2000) {
+            $etAgeMin = [int](((Get-Date) - $etInfo.LastRunTime).TotalMinutes)
+            $nextTxt = ''
+            if ($etInfo.NextRunTime -and $etInfo.NextRunTime.Year -gt 2000) { $nextTxt = ('，下一次 ' + $etInfo.NextRunTime.ToString('HH:mm')) }
+            $lastTxt = ('上次运行：' + $etInfo.LastRunTime.ToString('MM-dd HH:mm') + '（' + $etAgeMin + ' 分钟前），结果 ' + $etInfo.LastTaskResult + $nextTxt)
+        } else {
+            $lastTxt = '上次运行：从没跑过'
+        }
+    } catch { }
+    $sched = @()
+    if ($ensureTask.Settings.DisallowStartIfOnBatteries) { $sched += '电池供电时不启动（自愈链会整链停摆）' }
+    if (-not $ensureTask.Settings.StartWhenAvailable) { $sched += '错过的轮次不补跑' }
+    $schedTxt = '电池也启动 / 错过补跑'
+    if ($sched.Count -gt 0) { $schedTxt = ($sched -join '；') }
+    Info ('DesktopPage Ensure ' + $lastTxt + '；调度：' + $schedTxt)
+}
 
 Write-Host "== 进程"
 $ahk = Get-Process -Name 'AutoHotkey64' -ErrorAction SilentlyContinue
@@ -67,7 +92,9 @@ $lively = Get-Process -Name 'Lively' -ErrorAction SilentlyContinue
 if ($lively) { Ok ("Lively 运行中 (pid " + ($lively.Id -join ',') + ")") } else { Info "Lively 未运行（壁纸不会显示）" }
 
 $agentPid = Read-Pid (Join-Path $InstallDir 'dsh-agent.pid')
-if ($agentPid -gt 0 -and (Get-Process -Id $agentPid -ErrorAction SilentlyContinue)) {
+# 代理在不在，后面「端口连不上」那段也要用（唤醒宽限只对活着的进程开）
+$agentAlive = ($agentPid -gt 0 -and [bool](Get-Process -Id $agentPid -ErrorAction SilentlyContinue))
+if ($agentAlive) {
     Ok "桌面代理运行中 (dsh-agent.pid=$agentPid)"
 } else {
     Bad "桌面代理未运行（dsh-agent.pid=$agentPid，127.0.0.1:$AgentPort 不会有响应）"
@@ -126,14 +153,37 @@ Write-Host "== 采样进程（hwmon / wxmon）"
 # 写盘失败分支原来都是 catch { }（目录被换掉 / 权限变了 / 文件被占住），那种时候心跳照旧新鲜、
 # 面板却冻住 —— 所以单独看一眼壁纸目录里那份数据文件的 mtime。两个脚本现在也会把写盘失败记进
 # 自己的日志（hwmon.log / wxmon.log），红了先看那里的 write failed 行。
-# 宽限两档：
-#   ① 机器开机不足 900 秒 → 只记 info。睡眠会冻结 Start-Sleep 的计时（2026-11-25 实测：
-#      醒来后还要把剩余 300 秒睡完），刚唤醒时心跳必然很老，按秒判是假红制造机。
-#   ② 心跳过期但不超过「阈值 + 900 秒」→ 只记 info。ensure-all 每 2 分钟一轮，会「心跳老化
+# 宽限三档（2026-12-07 从两档改成三档）：
+#   ① 数据文件存在、但它的年龄比「机器清醒多久」还大 → 写在睡/开机之前，不能算「现在不动」→ info。
+#      这一档是给睡眠唤醒的：机器睡多久心跳就停多久（2026-12-07 实测心跳 54746 秒 = 睡了 15.5 小时），
+#      而唤醒后采样进程 5 秒内就进下一轮、那一轮还要先把定位/天气跑完（本机全失手 40 秒以上）。
+#      必须带「比清醒时长还老」这一条可证伪的判据 —— 只看「清醒不足 900 秒」会把唤醒后真卡死、
+#      以及「心跳文件根本不存在」也一起遮掉（RES-026 咬住的正是后者）。
+#   ② 心跳与数据文件都还没有、且机器清醒不足 900 秒 → info（刚装 / 刚开机，一回合还没跑完）。
+#   ③ 心跳过期但不超过「阈值 + 900 秒」→ info。ensure-all 每 2 分钟一轮，会「心跳老化
 #      → 复核 → 定点杀 → 当场重拉」，刚过期的那一刻正是它在干活的时候。
-# 超过两档才 FAIL：那时自愈也已经失败了（与游戏守卫那段同一个理由）。
+# 三档都不中才 FAIL：那时自愈也已经失败了（与游戏守卫那段同一个理由）。
+# 「开机多久」不等于「清醒多久」：睡眠唤醒不重置 LastBootUpTime（2026-12-07 实测 12-06 21:02 开机、
+# 12-07 13:27:36 从睡眠恢复，开机时长 59471 秒，而机器只醒了 9 秒）→ 唤醒后人跑自检，第一档宽限
+# 根本不会触发，报的是「自愈也没成功」的假红。清醒时长取「开机时长」与「距上次唤醒」里更小的那个。
 $bootAge = -1
 try { $bootAge = [int]((Get-Date) - (Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime).TotalSeconds } catch { $bootAge = -1 }
+$wakeAge = -1
+try {
+    $nowW = Get-Date
+    foreach ($evq in @(
+            @{ Provider = 'Microsoft-Windows-Power-Troubleshooter'; Id = 1 },
+            @{ Provider = 'Microsoft-Windows-Kernel-Power'; Id = 107 }
+        )) {
+        $evs = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = $evq.Provider; Id = $evq.Id } -MaxEvents 1 -ErrorAction Stop)
+        if ($evs.Count -gt 0 -and $evs[0].TimeCreated) {
+            $evAge = [int]($nowW - $evs[0].TimeCreated).TotalSeconds
+            if ($evAge -ge 0 -and ($wakeAge -lt 0 -or $evAge -lt $wakeAge)) { $wakeAge = $evAge }
+        }
+    }
+} catch { }
+$awakeAge = $bootAge
+if ($wakeAge -ge 0 -and ($awakeAge -lt 0 -or $wakeAge -lt $awakeAge)) { $awakeAge = $wakeAge }
 
 # 壁纸目录：与 hwmon.ps1 / wxmon.ps1 的 Resolve-WallpaperDir 同一套优先级
 # （DSH_WALLPAPER → Lively 的 WallpaperLayout.json → 含 dsh.js 的最新副本）。
@@ -217,8 +267,12 @@ foreach ($smp in @(
     $hintTail = ''
     if (-not $dataOk) { $hintTail = '；看 ' + $nm + '.log 的 write failed 行' }
     $staleAge = if ($dataOk) { $age } else { $dAge }
-    if ($bootAge -ge 0 -and $bootAge -le 900) {
-        Info ($nm + " 不健康（" + $why + "），但机器开机才 " + $bootAge + " 秒 —— 唤醒 / 刚启动期间正常，等 ensure-all 拉" + $hintTail)
+    $wokeStale = ($awakeAge -ge 0 -and $awakeAge -le 900 -and $staleAge -ge 0 -and $staleAge -gt $awakeAge)
+    $noEvidence = ($age -lt 0 -and $dAge -lt 0)
+    if ($wokeStale) {
+        Info ($nm + " 不健康（" + $why + "），但这份数据比机器醒着的时间还老（清醒 " + $awakeAge + " 秒 = 开机 " + $bootAge + "s / 距上次唤醒 " + $wakeAge + "s）—— 写在睡之前，等 ensure-all 拉" + $hintTail)
+    } elseif ($noEvidence -and $awakeAge -ge 0 -and $awakeAge -le 900) {
+        Info ($nm + " 不健康（" + $why + "），但机器清醒才 " + $awakeAge + " 秒且一回合还没跑完 —— 唤醒 / 刚启动期间正常，等 ensure-all 拉" + $hintTail)
     } elseif ($staleAge -ge 0 -and $staleAge -le ($lim + 900)) {
         Info ($nm + " 不健康（" + $why + "），仍在恢复宽限内（ensure-all 每 2 分钟补一次）" + $hintTail)
     } else {
@@ -227,15 +281,35 @@ foreach ($smp in @(
 }
 
 Write-Host "== 代理心跳与端口"
+# 这两项是全脚本最后一对「绝对年龄 / 绝对可达」判据，而睡眠会把心跳冻结在睡前那一刻、
+# 把端口探测挤进冷启动里。真机证据（2026-12-14 从 12-13 23:20:32 的长睡醒来）：
+#   21:07:23 唤醒 → 21:07:36（+13 秒）agent-watch 记
+#   `agent unhealthy #1 pid=13240 alive=True hb=True port=False` —— 进程在、心跳新鲜，
+#   400ms 的 TCP 探测就是打不住；同一时刻 dsh-agent.log 的第一次 /state.js 要 6516ms，
+#   到 21:08:13 才回到 46ms。夜间自动化正好在唤醒后十几秒跑自检，旧写法必报「端口连不上」。
+# 宽限带可证伪的那一半：心跳比「距上次唤醒」还老 ⇒ 必然写在睡之前；只认「刚醒」会把
+# 「真丢了心跳 / 真没监听」一起遮掉。进程已死、拿不到唤醒事件、醒够 120 秒照旧判 FAIL。
+$hbFresh = $false
+$hbSlept = $false
 $hb = Join-Path $InstallDir 'dsh-agent.hb'
 if (Test-Path $hb) {
-    $age = ((Get-Date) - (Get-Item $hb).LastWriteTime).TotalSeconds
-    if ($age -le 45) { Ok ("心跳新鲜（{0:N0} 秒前）" -f $age) }
-    else { Bad ("心跳过期（{0:N0} 秒）——代理可能假死，等 agent-watch 自愈" -f $age) }
+    $hbAge = ((Get-Date) - (Get-Item $hb).LastWriteTime).TotalSeconds
+    $hbFresh = ($hbAge -le 45)
+    $hbSlept = ($awakeAge -ge 0 -and $hbAge -gt $awakeAge)
+    if ($hbFresh) { Ok ("心跳新鲜（{0:N0} 秒前）" -f $hbAge) }
+    elseif ($hbSlept -and $awakeAge -le 120) { Info ("心跳停在睡之前（{0:N0} 秒没更新，而机器才醒 {1:N0} 秒）—— 唤醒后还没轮到代理，等 agent-watch" -f $hbAge, $awakeAge) }
+    else { Bad ("心跳过期（{0:N0} 秒）——代理可能假死，等 agent-watch 自愈" -f $hbAge) }
 } else {
     Info "dsh-agent.hb 不存在（代理从没起来过）"
 }
-if (Test-Tcp $AgentPort 600) { Ok "127.0.0.1:$AgentPort 可连接" } else { Bad "127.0.0.1:$AgentPort 连不上（代理没监听）" }
+$tcpOk = Test-Tcp $AgentPort 600
+if ($tcpOk) {
+    Ok "127.0.0.1:$AgentPort 可连接"
+} elseif ($awakeAge -ge 0 -and $awakeAge -le 120 -and $agentAlive -and ($hbFresh -or $hbSlept)) {
+    Info ("127.0.0.1:" + $AgentPort + " 连不上，但机器才醒 " + $awakeAge + " 秒、代理进程在、心跳也在 —— 唤醒后头几十秒冷启动打不住 600ms 探测（真机 +13 秒时 agent-watch 同样记 port=False），稍等再验")
+} else {
+    Bad "127.0.0.1:$AgentPort 连不上（代理没监听）"
+}
 
 Write-Host "== 游戏守卫（库外进程 SessionGuard）"
 # 守卫装在 %LOCALAPPDATA%\SessionGuard\，**不在本仓库**。它只做一件事：`[games]` 名单里有游戏
@@ -258,10 +332,15 @@ if (-not (Test-Path -LiteralPath $guardExe)) {
     }
     $gProcOk = ($guardProcs.Count -gt 0)
     $gBeatOk = ($gAge -ge 0 -and $gAge -le 60)
+    # 睡眠唤醒（2026-12-12）：心跳停在睡前那一刻，`$gAge` 里绝大部分是「机器在睡」而不是
+    # 「守卫没恢复」。可证伪的那一半 —— 心跳比「距上次唤醒」还老 ⇒ 必然写在醒来之前；
+    # 醒来之后才写的心跳照旧判过期（与 verify 的采样段 2026-12-07、ensure-all 2026-12-11 同一套）。
+    $gSlept = ($gAge -ge 0 -and $awakeAge -ge 0 -and $gAge -gt $awakeAge)
     if ($gProcOk) { Ok ("游戏守卫运行中 (pid " + ($guardProcs.Id -join ',') + ")") }
     else { Info "游戏守卫没在跑（ensure-all 每 2 分钟会补一次）" }
     if ($gBeatOk) { Ok ("守卫心跳新鲜（{0:N0} 秒前）" -f $gAge) }
     elseif ($gAge -lt 0) { Info "guard-heartbeat.txt 不存在（守卫从没写过心跳）" }
+    elseif ($gSlept) { Info ("守卫心跳停在睡之前（{0:N0} 秒没更新，而机器清醒才 {1:N0} 秒）—— 唤醒后正常，等 ensure-all 拉" -f $gAge, $awakeAge) }
     else { Info ("守卫心跳已 {0:N0} 秒没更新（>60s 视为卡死，ensure-all 会按 guard.pid 重拉）" -f $gAge) }
 
     if (-not ($gProcOk -and $gBeatOk)) {
@@ -270,15 +349,23 @@ if (-not (Test-Path -LiteralPath $guardExe)) {
         if ($gStale -lt 0 -and (Test-Path -LiteralPath $guardPidF)) {
             try { $gStale = [int]((Get-Date) - (Get-Item -LiteralPath $guardPidF).LastWriteTime).TotalSeconds } catch { $gStale = -1 }
         }
-        if ($gStale -gt 600) {
+        # 「多久没恢复」在跨过一次睡眠后不能拿绝对年龄：一觉 21 小时醒来，$gStale 是 78,000 秒，
+        # 可实际「醒来后还没恢复」只有几十秒，而 ensure-all 的唤醒宽限（180 秒）正故意不动它 ——
+        # 按绝对年龄判就是一句「自愈也失败」的假红（2026-12-12 真机：唤醒 22:53:36，守卫心跳 22:56
+        # 才刷新，前 2.4 分钟里这一段必报红）。标记写在睡之前时，只算醒来之后那一段。
+        $gJudge = $gStale
+        $gJudgeSlept = $false
+        if ($gStale -ge 0 -and $awakeAge -ge 0 -and $gStale -gt $awakeAge) { $gJudge = $awakeAge ; $gJudgeSlept = $true }
+        if ($gJudge -gt 600) {
             $gFail = $null
             $egl = Join-Path $InstallDir 'ensure-all.log'
             if (Test-Path $egl) {
                 $el = @(Get-Content $egl -Tail 200 -Encoding utf8 | Where-Object { $_ -match 'SessionGuard start FAILED' })
                 if ($el.Count -gt 0) { $gFail = $el[-1].Trim() }
             }
-            if ($gFail) { Bad ("游戏守卫已 {0:N0} 秒没恢复，自愈也失败过：{1}" -f $gStale, $gFail) }
-            else { Bad ("游戏守卫已 {0:N0} 秒没恢复（进程={1}，心跳={2}s）—— 这期间开游戏，抽屉可能被误拉起" -f $gStale, $gProcOk, $gAge) }
+            if ($gFail) { Bad ("游戏守卫已 {0:N0} 秒没恢复，自愈也失败过：{1}" -f $gJudge, $gFail) }
+            elseif ($gJudgeSlept) { Bad ("游戏守卫醒来后已 {0:N0} 秒没恢复（心跳停在睡之前，自动宽限已过）—— 这期间开游戏，抽屉可能被误拉起" -f $gJudge) }
+            else { Bad ("游戏守卫已 {0:N0} 秒没恢复（进程={1}，心跳={2}s）—— 这期间开游戏，抽屉可能被误拉起" -f $gJudge, $gProcOk, $gAge) }
         } else {
             Info ("守卫正在恢复中（进程=" + $gProcOk + "，心跳=" + $gAge + "s），10 分钟内不算失败")
         }
@@ -286,17 +373,34 @@ if (-not (Test-Path -LiteralPath $guardExe)) {
 }
 
 Write-Host "== HTTP 接口"
+# 这一段是全脚本最后一处「拿热态假设套唤醒窗口」的固定超时（与 §8-54 / §8-55 / §8-56 同族）：
+# 睡眠醒来后第一次访问代理要先把页面从休眠文件换回内存 —— 真机 dsh-agent.log 实测：
+#   12-13 11:32:32（唤醒 +11s） /state.js 6922ms、11:32:56 9484ms
+#   12-14 21:07:44（唤醒 +21s） /state.js 6516ms
+#   12-15 21:46:50 /state.js 10781ms、21:48:42 41781ms
+# 旧写法逐条 -TimeoutSec 6 且失败一律 Bad → 落在这些窗口里报「GET /state.js 失败：操作已超时」
+# → 退出码 ≥1，而代理完全正常。唤醒窗口（清醒 ≤900 秒）内把单条超时放宽到 15 秒；真超时只在
+# 「刚醒 ≤900 秒 + 代理进程在（$agentAlive）+ 心跳有证据（$hbFresh / $hbSlept）」时降为 info，
+# 醒够久 / 进程已死 / 拿不到唤醒事件照旧判失败（宽限必须带可证伪的那一半）。
+$httpTimeoutSec = 6
+if ($awakeAge -ge 0 -and $awakeAge -le 900) { $httpTimeoutSec = 15 }
 $state = ''
 foreach ($ep in @('/state.js','/log.js','/media.js','/scroll.js','/dock.js','/todo.gif','/rect.gif')) {
     try {
-        $r = Invoke-WebRequest -Uri ('http://127.0.0.1:' + $AgentPort + $ep) -TimeoutSec 6 -UseBasicParsing
+        $r = Invoke-WebRequest -Uri ('http://127.0.0.1:' + $AgentPort + $ep) -TimeoutSec $httpTimeoutSec -UseBasicParsing
         if ($r.StatusCode -ne 200) { Bad "GET $ep 状态码 $($r.StatusCode)" ; continue }
         $body = ''
         if ($r.Content -is [string]) { $body = $r.Content }
         if ($body) { Ok ("GET $ep -> " + $body.Substring(0, [Math]::Min(60, $body.Length)).Replace("`r", ' ').Replace("`n", ' ')) }
         else { Ok "GET $ep -> 200（二进制/空响应）" }
         if ($ep -eq '/state.js') { $state = $body }
-    } catch { Bad ("GET $ep 失败：" + $_.Exception.Message) }
+    } catch {
+        if ($awakeAge -ge 0 -and $awakeAge -le 900 -and $agentAlive -and ($hbFresh -or $hbSlept)) {
+            Info ("GET $ep 在唤醒窗口内超时（机器才醒 " + $awakeAge + " 秒，代理进程在、心跳也有证据）—— 冷 I/O 未预热，这一次不判失败：" + $_.Exception.Message)
+        } else {
+            Bad ("GET $ep 失败：" + $_.Exception.Message)
+        }
+    }
 }
 if ($state) {
     if ($state -match 'web:true')   { Ok "DSH web 在线" } else { Info "DSH web 不在线（state.web=false）" }
@@ -345,10 +449,11 @@ if (Test-Path $sal) {
     # 「末尾 N 行里出现过 STILL DOWN 就失败」是假红制造机：一轮启动只写 4~6 行，末 12 行
     # 里能同时躺着两轮多，一次失败会连着红好几轮。历史上有两条（11-05 21:47、11-14 0:38），
     # 之后几十轮全是 done —— 按老写法只要它还留在窗口里就一直报。与 RES-008 同一套判据：
-    # 按 "start: appDir=" 切轮次，只看最近一轮能判的：
-    #   有 done              → 成功，再确认这一轮没有 STILL DOWN
-    #   没 done 且 ≤120s     → 这一轮还在跑，跳过
-    #   没 done 且 >120s     → 卡住（11-05 那次 start-all.vbs 漏 Dim 就是这个形状）
+    # 按 "start: appDir=" 切轮次，**只看最新一轮**：
+    #   有 done                → 成功，再确认这一轮没有 STILL DOWN
+    #   没 done 且起点在睡之前    → 被睡眠打断，不下结论（2026-12-13）
+    #   没 done 且 ≤120s        → 这一轮还在跑，跳过
+    #   没 done 且 >120s        → 卡住（11-05 那次 start-all.vbs 漏 Dim 就是这个形状）
     $sl = @(Get-Content $sal -Tail 300 -Encoding utf8)
     $rounds = @(); $cur = $null
     foreach ($l in $sl) {
@@ -359,30 +464,37 @@ if (Test-Path $sal) {
     if ($rounds.Count -eq 0) {
         Info "start-all.log 里没有轮次标记（start: appDir=），无从判断启动链"
     } else {
-        $verdict = $null
-        for ($i = $rounds.Count - 1; $i -ge 0; $i--) {
-            $r = @($rounds[$i])
-            $ageSec = 999999.0
-            if ($r[0] -match '^(\d{4}-\d{1,2}-\d{1,2}\s+\d{1,2}:\d{2}:\d{2})') {
-                # 小时不补零（11-14 那轮写的是 0:38:35），格式串用单字符 M/H
-                try { $ageSec = ((Get-Date) - [datetime]::ParseExact($matches[1], 'yyyy-M-d H:mm:ss', $null)).TotalSeconds } catch { $ageSec = 999999.0 }
-            }
-            $hasDone = [bool]($r -match 'done\s*$')
-            if (-not $hasDone -and $i -eq ($rounds.Count - 1) -and $ageSec -le 120) { continue }
-            $verdict = $r
-            break
+        # 只判**最新一轮**。旧轮次已被更新的启动取代，拿它下结论就是「把历史当现在」：
+        # 2026-12-13 之前，最新一轮没 done 且 ≤120 秒时会 `continue` 到上一条，然后把**上一条**
+        # 的结论写成「最近一轮走到 done」；上一条若留着 STILL DOWN 还会当场报红 —— 而真正那一轮
+        # 正在跑（「建完后顺手跑一次自检」正好落在这 120 秒里）。
+        $r = @($rounds[-1])
+        $ageSec = 999999.0
+        $ageKnown = $false
+        if ($r[0] -match '^(\d{4}-\d{1,2}-\d{1,2}\s+\d{1,2}:\d{2}:\d{2})') {
+            # 小时不补零（11-14 那轮写的是 0:38:35），格式串用单字符 M/H
+            try {
+                $ageSec = ((Get-Date) - [datetime]::ParseExact($matches[1], 'yyyy-M-d H:mm:ss', $null)).TotalSeconds
+                $ageKnown = $true
+            } catch { $ageSec = 999999.0; $ageKnown = $false }
         }
-        if (-not $verdict) {
+        $hasDone = [bool]($r -match 'done\s*$')
+        # 「多久没走到 done」在跨过一次睡眠后不能拿绝对年龄比（与 §8-47 采样段、§8-52 守卫段
+        # 同一条可证伪判据）：一觉 10 小时醒来，$ageSec 是 36,000 秒，可这一轮只跑了十几秒就被
+        # 系统断开（start 写了、done 没写）。起点比「距上次唤醒」还老 ⇒ 必然跨过睡眠 ⇒ 不下结论。
+        # 时间戳解析不出来时不放这个宽限（$ageKnown = $false）—— 否则日志格式一坏，真卡死就永久变成 info。
+        $roundSlept = ($ageKnown -and $awakeAge -ge 0 -and $ageSec -gt $awakeAge)
+        $down = @($r -match 'STILL DOWN')
+        if ($down.Count -gt 0) {
+            Bad ("启动链路最近一轮有 STILL DOWN：" + $down[-1])
+        } elseif (-not $hasDone -and $roundSlept) {
+            Info ("启动链路最近一轮跨过了一次睡眠（起点 {0:N0} 秒前，机器只清醒了 {1:N0} 秒，没走到 done）—— 被睡眠打断，本轮不下结论" -f $ageSec, $awakeAge)
+        } elseif (-not $hasDone -and $ageSec -le 120) {
             Info "启动链路最近一轮还在跑（≤120 秒未到 done，本轮不下结论）"
+        } elseif (-not $hasDone) {
+            Bad ("启动链路最近一轮卡住了（没走到 done，已有 {0:N0} 秒，wscript 可能弹着模态框）：{1}" -f $ageSec, $r[-1])
         } else {
-            $down = @($verdict -match 'STILL DOWN')
-            if ($down.Count -gt 0) {
-                Bad ("启动链路最近一轮有 STILL DOWN：" + $down[-1])
-            } elseif (-not [bool]($verdict -match 'done\s*$')) {
-                Bad ("启动链路最近一轮卡住了（没走到 done，wscript 可能弹着模态框）：" + $verdict[-1])
-            } else {
-                Ok ("启动链路最近一轮走到 done，无 STILL DOWN（本轮 " + $verdict.Count + " 行 / 窗口内 " + $rounds.Count + " 轮）")
-            }
+            Ok ("启动链路最近一轮走到 done，无 STILL DOWN（本轮 " + $r.Count + " 行 / 窗口内 " + $rounds.Count + " 轮）")
         }
     }
 } else { Info "start-all.log 不存在（还没通过计划任务启动过）" }

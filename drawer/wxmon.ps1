@@ -206,9 +206,25 @@ function Get-CityFromNominatim([double]$la, [double]$lo) {
     # OpenStreetMap Nominatim：免费、无 key，要求带 UA、<=1 次/秒（我们最多 15 分钟一次，远低于限制）。
     # 本机实测常年不可用（2026-12-01 前一整夜连续 20+ 轮全是 12s「操作超时」），
     # 所以它只能当**第一选择**，不能当唯一选择 —— 否则下面的坐标永远换不出城市名。
+    #
+    # 熔断（2026-12-03）：12-01 起它在本机 **每一轮都失败**（wxmon.log 里每 15 分钟一行
+    #   `reverse-geo(nominatim) failed: 操作超时`，三天一次没成）。代价是每轮白等 6 秒，
+    #   还把 `weather: fetch failed` 这类真信号埋在几百行同款噪音里。
+    #   连续失败 3 次 → 停 60 分钟（这段时间连请求都不发，直接返回空串，由第二家接管），
+    #   到点只放**一次**探测；拿到响应就复位（哪怕解析不出城市名 —— 那是坐标的问题，
+    #   不是服务的问题），网络恢复不需要重启进程。跳过的轮次不打日志。
+    #   两个阈值写在函数里而不是文件头常量：STA-025 要把它整段取出来跑活体。
+    if (-not $script:nomTrip) { $script:nomTrip = 3 }
+    if (-not $script:nomCool) { $script:nomCool = 60 }
+    if ($script:nomFails -isnot [int]) { $script:nomFails = 0 }
+    if ($script:nomSkipUntil -isnot [datetime]) { $script:nomSkipUntil = [DateTime]::MinValue }
+    if ((Get-Date) -lt $script:nomSkipUntil) { return '' }
     try {
         $u = "https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=$la&lon=$lo&accept-language=zh-CN&zoom=10"
         $r = Invoke-RestMethod -TimeoutSec 6 -Uri $u -Headers @{ 'User-Agent' = 'DesktopPage/1.0 (desktop drawer weather)' }
+        # 能拿到响应就说明服务可达 —— 复位熔断，别让几小时前的失败继续按住它
+        $script:nomFails = 0
+        $script:nomSkipUntil = [DateTime]::MinValue
         $city = ''
         # 中文结果里 address.city 常是「区」（天河区），真正的市藏在 display_name（…, 广州市, 广东省, …）
         if ($r.display_name) {
@@ -226,7 +242,13 @@ function Get-CityFromNominatim([double]$la, [double]$lo) {
         if ($city) { return ($city -replace '市$', '') }
         return ''
     } catch {
-        Write-WxLog ('reverse-geo(nominatim) failed: ' + $_.Exception.Message)
+        $script:nomFails = $script:nomFails + 1
+        if ($script:nomFails -ge $script:nomTrip) {
+            $script:nomSkipUntil = (Get-Date).AddMinutes($script:nomCool)
+            Write-WxLog ('reverse-geo(nominatim) failed ' + $script:nomFails + ' in a row: ' + $_.Exception.Message + ' -- skip ' + $script:nomCool + ' min')
+        } else {
+            Write-WxLog ('reverse-geo(nominatim) failed: ' + $_.Exception.Message)
+        }
         return ''
     }
 }
@@ -309,7 +331,11 @@ function Save-Loc($l) {
             ts   = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
             city = $l.city; lat = $l.lat; lon = $l.lon; src = $l.src
         }
-        [System.IO.File]::WriteAllText($locFile, (ConvertTo-Json $o -Compress), (New-Object System.Text.UTF8Encoding($false)))
+        # 2026-12-20：tmp + 原子覆盖 —— 原来直写是先截空再写，撞上 Load-Loc 读到空/半截就当没缓存；
+        # -ErrorAction Stop 不能省（本脚本 $ErrorActionPreference 是 SilentlyContinue）
+        $tmpLoc = $locFile + '.tmp'
+        [System.IO.File]::WriteAllText($tmpLoc, (ConvertTo-Json $o -Compress), (New-Object System.Text.UTF8Encoding($false)))
+        Move-Item -LiteralPath $tmpLoc -Destination $locFile -Force -ErrorAction Stop
     } catch { }
 }
 
@@ -378,6 +404,10 @@ $nextResolve = (Get-Date).AddSeconds($resolveEvery)
 Write-WxLog ('start pid=' + $PID + ' dir=' + $dir)
 
 while ($true) {
+    # 一轮的「开工时刻」（2026-12-09 新增）：等待期睡着由下面的 wake gap 管，
+    # 但「开工之后才睡着」的那一轮会把 $roundEnd 写成醒来之后的时刻，wake gap 就永远不出现 ——
+    # 只有记下开工时刻，才分得清「这一轮跨过了睡眠」还是「它本来就慢」。
+    $roundT0 = Get-Date
     # 壁纸目录复核：新目录必须真有 dsh.js 才切（解析兜底的 dsqq0001.ab1 在别的机器上可能不存在）
     if ((Get-Date) -ge $nextResolve) {
         $nextResolve = (Get-Date).AddSeconds($resolveEvery)
@@ -473,6 +503,14 @@ while ($true) {
     # 采样循环卡在一个没有超时的调用里（-TimeoutSec 管不到 DNS 解析），日志一行不写、
     # 天气面板冻在前一晚的温度上；只有心跳能让 2 分钟兜底巡检看出「它不动了」。
     Write-WxHb
+
+    # 一轮「开工期间」机器睡了也要留痕（2026-12-09 实测）：休眠会冻结正在等的 HTTP 请求，
+    # 醒来后这一轮带着超时结束，而下面的 $roundEnd 是「醒来之后」才赋的值 —— $gap 只剩几秒，
+    # wake gap 那一行永远不会出现。当天 08:02 睡下、21:37 醒来那段 13.6 小时在 wxmon.log 里
+    # 一个字都没有，旁边只有一条看起来像「天气源超时」的假故障。正常一轮最长约 40 秒
+    #（系统定位 8s + 两家反查各 6~8s + 天气 20s），开工时长超过 120 秒就说明跨过了一次睡眠。
+    $roundSpan = [int]((Get-Date) - $roundT0).TotalSeconds
+    if ($roundSpan -gt 120) { Write-WxLog ('round span ' + $roundSpan + 's: machine slept mid-round, fetch failures above may be bogus') }
 
     # 睡到「墙钟上的截止时刻」，不再用 Start-Sleep -Seconds $Interval（2026-11-25 修复）：
     # 系统睡眠会冻结 Start-Sleep 的计时器，醒来后它还要把「剩余时间」睡完 —— 实测 00:21 睡下、
