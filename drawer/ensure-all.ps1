@@ -205,6 +205,18 @@ try {
     if (Test-Path $guardFlagF) {
         $guardAge = ((Get-Date) - (Get-Item $guardFlagF).LastWriteTime).TotalSeconds
         if ($guardAge -lt 120) { $guardActive = $true }
+        else {
+            # 睡眠唤醒（2026-12-21）：游戏开着睡过去时标记停在睡前；醒来后 ensure-all 若抢在
+            # 守卫下一次刷标记（每 5s）之前跑，会把「游戏还在跑」误判成「标记陈旧 = 守卫已死」
+            # 而去补抽屉 —— 反作弊直接连坐。标记比「距上次唤醒」还老 ⇒ 必然写在睡前 ⇒
+            # 按「仍在守卫」保守处理；180 秒窗口与 $killWakeGraceSec 一致，醒够久仍陈旧就
+            # 照旧放手（守卫真死了，标记陈旧后抽屉要能自愈）。
+            $guardWakeAge = Get-ResumeAgeSec
+            if (Test-PredatesWake ([int]$guardAge) $guardWakeAge $killWakeGraceSec) {
+                $guardActive = $true
+                Log ('ensure: game guard mark ' + [int]$guardAge + 's predates the wake (' + $guardWakeAge + 's ago) - treated active')
+            }
+        }
     }
 } catch { $guardActive = $false }
 if ($guardActive) {
