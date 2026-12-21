@@ -222,8 +222,23 @@ Test-Case RES-005 '健壮' '数据落盘使用原子替换' medium {
         finally { try { [System.IO.Directory]::Delete($tmpW, $true) } catch { } }
     }
 
+    # 2026-12-22 补：items.tsv（抽屉图标清单）的整份重写还是 WriteAllLines 直写 ——
+    # Build-IconCache 全量模式先截成 0 字节再补齐，而 AHK 的 LoadItems() / dock-add-host 的查图标
+    # 都在读它；撞上就是「抽屉只剩系统项」或「加项拿不到图标名」（两处都静默不报错）。
+    # 全量重写必须 tmp + Move-Item -Force；-AddPath 只追加单行、不截断整个文件，不在此列。
+    $bic = Read-Raw (Join-Path $root 'drawer\Build-IconCache.ps1')
+    if ($bic -match 'WriteAllLines\(\s*\$tsv\b') { $bad += 'Build-IconCache.ps1 还在直写 items.tsv（WriteAllLines）' }
+    if ($bic -notmatch '\$tsvTmp\s*=\s*\$tsv\s*\+\s*''\.tmp''') { $bad += 'Build-IconCache.ps1 没写 items.tsv 的 tmp 文件' }
+    elseif ($bic -notmatch 'Move-Item[^\r\n]*\$tsvTmp[^\r\n]*\$tsv[^\r\n]*-Force') { $bad += 'Build-IconCache.ps1 没把 tmp 原子覆盖到 items.tsv（Move-Item -Force）' }
+
+    # 备用单次版选择框 dock-add.ps1（主链走 dock-add-host）也写 dock.txt，原来同样是 WriteAllLines 直写；
+    # 与宿主 / Save-Dock 同一套 tmp + Move-Item -Force 原子覆盖。
+    $da = Read-Raw (Join-Path $root 'drawer\dock-add.ps1')
+    if ($da -match 'WriteAllLines\(\s*\$dock\s*,') { $bad += 'dock-add.ps1 还在直写 dock.txt（WriteAllLines）' }
+    if ($da -notmatch 'Move-Item[^\r\n]*\$tmp[^\r\n]*\$dock[^\r\n]*-Force') { $bad += 'dock-add.ps1 没把 tmp 原子覆盖到 dock.txt（Move-Item -Force）' }
+
     if ($bad.Count -gt 0) { throw ($bad -join '；') }
-    'hw-data / wx-data / layout / todo / todo-data / wx-loc（2026-12-20 补）七处 + dock 与 dock-add-host 两处（dock.txt / dock-add.state）都是 tmp + 原子覆盖'
+    'hw-data / wx-data / layout / todo / todo-data / wx-loc（2026-12-20 补）七处 + dock 与 dock-add-host 两处（dock.txt / dock-add.state）+ items.tsv 与备用 dock-add.ps1（2026-12-22 补）都是 tmp + 原子覆盖'
 } -Hint '不要用「先删再写」：进程被杀就丢布局；tmp 要同盘同目录（跨盘 Move 会退化成复制+删除）'
 
 Test-Case RES-006 '健壮' 'panel-rect 内容合法' low {

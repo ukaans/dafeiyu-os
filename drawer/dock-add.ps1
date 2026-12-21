@@ -52,4 +52,13 @@ foreach ($f in $dlg.FileNames) {
     $name = [System.IO.Path]::GetFileNameWithoutExtension($f)
     $rows += ($f + '|' + $name + '|' + $icon)
 }
-[System.IO.File]::WriteAllLines($dock, $rows, (New-Object System.Text.UTF8Encoding($false)))
+# 2026-12-22：与 dock-add-host.ps1 / Save-Dock 同一套落盘方式 —— tmp + Move-Item 原子覆盖。
+# 原来 WriteAllLines 直写（先截成 0 字节再补齐），而 dock.txt 同时被代理的 Get-Dock（每次 /dock.js）
+# 与 /launchpath.gif 白名单读；备用单次版跑起来会撞出「快捷启动少几项」。
+$tmp = $dock + '.tmp'
+try {
+    [System.IO.File]::WriteAllLines($tmp, $rows, (New-Object System.Text.UTF8Encoding($false)))
+    Move-Item -LiteralPath $tmp -Destination $dock -Force -ErrorAction Stop
+} catch {
+    try { [System.IO.File]::Delete($tmp) } catch { }
+}
