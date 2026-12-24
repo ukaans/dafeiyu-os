@@ -237,8 +237,50 @@ Test-Case RES-005 '健壮' '数据落盘使用原子替换' medium {
     if ($da -match 'WriteAllLines\(\s*\$dock\s*,') { $bad += 'dock-add.ps1 还在直写 dock.txt（WriteAllLines）' }
     if ($da -notmatch 'Move-Item[^\r\n]*\$tmp[^\r\n]*\$dock[^\r\n]*-Force') { $bad += 'dock-add.ps1 没把 tmp 原子覆盖到 dock.txt（Move-Item -Force）' }
 
+    # 2026-12-24 补：热重载令牌 page-reload.txt（Invoke-ReloadGif）还是 WriteAllText 直写；
+    # 同族还扫出三处端口 / 进度生成物也是直写：代理的 agent-port.txt、media-pos.json（网易云进度），
+    # 以及 install.ps1 的 agent-port.txt / port.js（§5 早就写着「变了 tmp + Move-Item」，代码只对代理侧
+    # 的 port.js 做到了）。四处一起收紧：不许直写目标文件、必须 tmp + Move-Item -Force。
+    $rgBody = [regex]::Match($agent, '(?s)function Invoke-ReloadGif\([^)]*\)\s*\{.*?\r?\n\}').Value
+    if (-not $rgBody) { $bad += 'dsh-agent.ps1 里取不出 Invoke-ReloadGif 函数体' }
+    else {
+        if ($rgBody -match 'WriteAllText\(\s*\$reloadFile\s*,') { $bad += 'dsh-agent.ps1 的 Invoke-ReloadGif 还在直写 page-reload.txt（WriteAllText）' }
+        if ($rgBody -notmatch '\$reloadFile\s*\+\s*''\.tmp''') { $bad += 'Invoke-ReloadGif 没写 page-reload.txt 的 tmp 文件' }
+        elseif ($rgBody -notmatch 'Move-Item[^\r\n]*\$reloadFile[^\r\n]*-Force') { $bad += 'Invoke-ReloadGif 没把 tmp 原子覆盖到 page-reload.txt（Move-Item -Force）' }
+    }
+    if ($agent -match 'WriteAllText\(\s*\$pf\s*,\s*\$pv') { $bad += 'dsh-agent.ps1 还在直写 agent-port.txt（WriteAllText）' }
+    if ($agent -notmatch 'Move-Item[^\r\n]*\$pf[^\r\n]*-Force') { $bad += 'dsh-agent.ps1 写 agent-port.txt 没做原子覆盖（Move-Item -Force）' }
+    if ($agent -match 'WriteAllText\(\s*\$script:neStateFile\s*,') { $bad += 'dsh-agent.ps1 还在直写 media-pos.json（WriteAllText）' }
+    if ($agent -notmatch 'Move-Item[^\r\n]*\$script:neStateFile[^\r\n]*-Force') { $bad += 'dsh-agent.ps1 写 media-pos.json 没做原子覆盖（Move-Item -Force）' }
+    $inst = Read-Raw (Join-Path $root 'install.ps1')
+    if ($inst -match 'WriteAllText\(\(Join-Path \$InstallDir ''agent-port\.txt''\)') { $bad += 'install.ps1 还在直写 agent-port.txt（WriteAllText）' }
+    if ($inst -notmatch 'Move-Item[^\r\n]*\$portTxt[^\r\n]*-Force') { $bad += 'install.ps1 写 agent-port.txt 没做原子覆盖（Move-Item -Force）' }
+    if ($inst -match 'WriteAllText\(\(Join-Path \$wallDest ''port\.js''\)') { $bad += 'install.ps1 还在直写 port.js（WriteAllText）' }
+    if ($inst -notmatch 'Move-Item[^\r\n]*\$portJs[^\r\n]*-Force') { $bad += 'install.ps1 写 port.js 没做原子覆盖（Move-Item -Force）' }
+
+    # page-reload.txt 活体（2026-12-24）：把 Invoke-ReloadGif 取出来在临时目录真跑 —— 令牌写得出、
+    # 内容是有效数字、不留 .tmp、覆盖已有令牌也成立。
+    if ($rgBody) {
+        $tmpR = Join-Path $env:TEMP ('dsh_reloadgif_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        [void](New-Item -ItemType Directory -Path $tmpR -Force)
+        try {
+            $rf = Join-Path $tmpR 'page-reload.txt'
+            $fake = '$reloadFile = ''' + $rf + '''; $gif = [byte[]](1); $script:clock = [Diagnostics.Stopwatch]::StartNew(); $global:__rgLastLog = ''''; function Write-Raw($c, $b, $t) { }; function Agent-Log([string]$m) { $global:__rgLastLog = $m }; ' + $rgBody + '; Invoke-ReloadGif $null $null'
+            & ([scriptblock]::Create($fake))
+            if (-not (Test-Path -LiteralPath $rf)) { $bad += 'Invoke-ReloadGif 活体没写出 page-reload.txt' }
+            elseif ((Read-Raw $rf).Trim() -notmatch '^\d+$') { $bad += ('Invoke-ReloadGif 写出的令牌不是数字：' + (Read-Raw $rf)) }
+            if (Test-Path -LiteralPath ($rf + '.tmp')) { $bad += 'Invoke-ReloadGif 留下了 page-reload.txt.tmp' }
+            if ([string]$global:__rgLastLog -notmatch 'reload: token written') { $bad += ('Invoke-ReloadGif 活体没记成功日志：' + $global:__rgLastLog) }
+            Start-Sleep -Milliseconds 20
+            & ([scriptblock]::Create($fake))
+            if (-not (Test-Path -LiteralPath $rf)) { $bad += 'Invoke-ReloadGif 第二次覆盖后令牌文件不见了' }
+            if (Test-Path -LiteralPath ($rf + '.tmp')) { $bad += 'Invoke-ReloadGif 第二次覆盖留下了 .tmp' }
+        } catch { $bad += ('Invoke-ReloadGif 活体跑挂了：' + $_.Exception.Message) }
+        finally { try { [System.IO.Directory]::Delete($tmpR, $true) } catch { } }
+    }
+
     if ($bad.Count -gt 0) { throw ($bad -join '；') }
-    'hw-data / wx-data / layout / todo / todo-data / wx-loc（2026-12-20 补）七处 + dock 与 dock-add-host 两处（dock.txt / dock-add.state）+ items.tsv 与备用 dock-add.ps1（2026-12-22 补）都是 tmp + 原子覆盖'
+    'hw-data / wx-data / layout / todo / todo-data / wx-loc（2026-12-20 补）七处 + dock 与 dock-add-host 两处（dock.txt / dock-add.state）+ items.tsv 与备用 dock-add.ps1（2026-12-22 补）+ page-reload.txt / media-pos.json / 端口生成物（2026-12-24 补）都是 tmp + 原子覆盖'
 } -Hint '不要用「先删再写」：进程被杀就丢布局；tmp 要同盘同目录（跨盘 Move 会退化成复制+删除）'
 
 Test-Case RES-006 '健壮' 'panel-rect 内容合法' low {
