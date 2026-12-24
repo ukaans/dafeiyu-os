@@ -973,3 +973,90 @@ Test-Case CON-026 '契约' '数据文件表的写者列与代码对得上（脚�
     if ($bad.Count -gt 0) { throw ($bad -join '；') }
     ('§5 里点名脚本的 ' + $checked + ' 处写者与代码对得上（另 ' + $skipped + ' 行写者写成「代理 / AHK / 三端」这类，不做代码比对）')
 } -Hint '症状：照着 §5 的「写者」列去 grep，找不到那个脚本 / 脚本里根本不写这个文件 —— 说明表过期了（文件改名或写者换代）'
+
+
+Test-Case CON-027 '契约' '入口文档的软事实与代码对得上（轮询节奏 / 路由表驱动 / todo 字段）' low {
+    # 入口文档里的数字与函数名是「软事实」：改代码不会让它们跟着变，也没有任何编译期检查
+    # （§8-43 的用例条数停在 54、§8-64 的 80ms / {t,on} / CreateDrawer() / switch 分发都是这么烂掉的）。
+    # 判据只咬「能从代码里算出唯一正确答案」的那几条，不咬措辞：
+    #   ① 壁纸轮询节奏 —— 代码是 dsh.js 的 after(40, scrollPoll) / every(1200, poll) / every(1500, dockPoll)
+    #      与 media.js 的 schedule(1500)；文档在 项目地图 §3.1 的四行与 改造指南 §3 的 scrollPoll() 行、§6 的稳态请求行；
+    #   ② 代理路由是表驱动（$script:ROUTES / $script:ROUTES_PREFIX）—— 改造指南 §4.1 不许再教 if ($path -eq ...) 链；
+    #   ③ todo-data.js 的条目字段是 {t, d} —— 改造指南 §2.3 不许再写 {t,on}。
+    $root = Get-DshRoot
+    $dsh = Read-Raw (Join-Path $root 'wallpaper\dsh.js')
+    $media = Read-Raw (Join-Path $root 'wallpaper\media.js')
+    $agent = Read-Raw (Join-Path $root 'drawer\dsh-agent.ps1')
+    $map = Read-Raw (Join-Path $root 'docs\项目地图.md')
+    $guide = Read-Raw (Join-Path $root '改造指南.md')
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+
+    $scrollMs = 0; $stateMs = 0; $dockMs = 0; $mediaMs = 0
+    if ($dsh -match 'after\((\d+),\s*scrollPoll\)') { $scrollMs = [int]$matches[1] }
+    if ($dsh -match 'every\((\d+),\s*poll\)') { $stateMs = [int]$matches[1] }
+    if ($dsh -match 'every\((\d+),\s*dockPoll\)') { $dockMs = [int]$matches[1] }
+    $mi = $media.IndexOf("jsonp('/media.js'")
+    if ($mi -ge 0 -and $media.Substring($mi, [Math]::Min(400, $media.Length - $mi)) -match 'schedule\((\d+)\)') { $mediaMs = [int]$matches[1] }
+    if ($scrollMs -le 0 -or $stateMs -le 0 -or $dockMs -le 0 -or $mediaMs -le 0) {
+        throw ('壁纸轮询节奏在代码里认不出来（scroll=' + $scrollMs + ' state=' + $stateMs + ' dock=' + $dockMs + ' media=' + $mediaMs + '）—— 判据锚点失效了，先看 dsh.js / media.js 的写法')
+    }
+    $scrollTxt = ([string]$scrollMs) + 'ms'
+    $stateTxt = ([double]$stateMs / 1000).ToString('0.###', $inv) + 's'
+    $dockTxt = ([double]$dockMs / 1000).ToString('0.###', $inv) + 's'
+    $mediaTxt = ([double]$mediaMs / 1000).ToString('0.###', $inv) + 's'
+    $bad = @()
+
+    # ① 项目地图 §3.1 的四行
+    $i = $map.IndexOf('### 3.1 拉数据')
+    $j = if ($i -ge 0) { $map.IndexOf('### 3.2', $i) } else { -1 }
+    if ($i -lt 0 -or $j -lt 0) { $bad += '项目地图里找不到 §3.1 拉数据' }
+    else {
+        $rows = @($map.Substring($i, $j - $i) -split "`r?`n")
+        foreach ($p in @(
+                @{ r = '/state.js'; v = ('每 ' + $stateTxt) },
+                @{ r = '/dock.js'; v = ('每 ' + $dockTxt) },
+                @{ r = '/scroll.js'; v = ('每 ' + $scrollTxt) },
+                @{ r = '/media.js'; v = ('每 ' + $mediaTxt) })) {
+            $row = @($rows | Where-Object { $_ -match ('^\|\s*`' + [regex]::Escape($p.r) + '`') })
+            if ($row.Count -eq 0) { $bad += ('项目地图 §3.1 找不到 ' + $p.r + ' 那一行'); continue }
+            if ($row[0].IndexOf($p.v) -lt 0) { $bad += ('项目地图 §3.1 的 ' + $p.r + ' 行没写「' + $p.v + '」（代码就是这个节奏）') }
+        }
+    }
+
+    # ① 改造指南 §3 的 scrollPoll() 行 + §6 的稳态请求行
+    $gl = @($guide -split "`r?`n")
+    $sp = @($gl | Where-Object { $_ -match '^\|\s*`scrollPoll\(\)`' })
+    if ($sp.Count -eq 0) { $bad += '改造指南 §3 找不到 scrollPoll() 那一行' }
+    elseif ($sp[0] -notmatch ('(^|[^0-9.])' + [regex]::Escape($scrollTxt))) {
+        $bad += ('改造指南 §3 的 scrollPoll() 行没写 ' + $scrollTxt + '（代码就是这个节奏）')
+    }
+    $st = @($gl | Where-Object { $_.IndexOf('稳态请求') -ge 0 })
+    if ($st.Count -eq 0) { $bad += '改造指南 §6 找不到「稳态请求」那一行' }
+    else {
+        foreach ($p in @(
+                @{ r = '/state.js'; v = $stateTxt },
+                @{ r = '/dock.js'; v = $dockTxt },
+                @{ r = '/scroll.js'; v = $scrollTxt },
+                @{ r = '/media.js'; v = $mediaTxt })) {
+            $m = [regex]::Match($st[0], '`' + [regex]::Escape($p.r) + '`\s+([0-9.]+m?s)')
+            if (-not $m.Success) { $bad += ('改造指南 §6 稳态请求行里没写 ' + $p.r + ' 的节奏'); continue }
+            if ($m.Groups[1].Value -ne $p.v) { $bad += ('改造指南 §6 写 ' + $p.r + ' 是 ' + $m.Groups[1].Value + '，代码是 ' + $p.v) }
+        }
+    }
+
+    # ② 路由表驱动
+    if ($agent.IndexOf('$script:ROUTES = @{') -lt 0 -or $agent.IndexOf('$script:ROUTES_PREFIX = @(') -lt 0) {
+        $bad += '代理源码里找不到 $script:ROUTES / $script:ROUTES_PREFIX —— 判据锚点失效了'
+    }
+    if ($guide.IndexOf('$script:ROUTES') -lt 0) { $bad += '改造指南 §4.1 没提 $script:ROUTES（路由是表驱动的）' }
+    if ($guide.IndexOf('if ($path -eq') -ge 0) { $bad += '改造指南 §4.1 还在教 if ($path -eq ...) 链式分发（代理早已改成表驱动）' }
+    if ($guide.IndexOf('所有路由在一个 `switch` 里') -ge 0) { $bad += '改造指南 §4.1 还写着「所有路由在一个 switch 里」' }
+
+    # ③ todo-data.js 的字段名
+    if ($agent.IndexOf("', d: ") -lt 0) { $bad += '代理生成 todo-data.js 的地方找不到「, d: 」字段 —— 判据锚点失效了' }
+    if ($guide.IndexOf('{t,on}') -ge 0) { $bad += '改造指南 §2.3 还写着 __TODO=[{t,on}]（实际字段是 {t, d}）' }
+    if ($guide.IndexOf('{t, d}') -lt 0) { $bad += '改造指南 §2.3 没写清 __TODO 的条目字段是 {t, d}' }
+
+    if ($bad.Count -gt 0) { throw ($bad -join '；') }
+    ('轮询节奏（' + $stateTxt + ' / ' + $dockTxt + ' / ' + $scrollTxt + ' / ' + $mediaTxt + '）在 项目地图 §3.1 与 改造指南 §3/§6 三处一致；改造指南 §4.1 写的是表驱动 $script:ROUTES；todo 字段 {t, d} 与生成代码一致')
+} -Hint '症状：文档里写的毫秒数 / 函数名 / 数据结构跟代码对不上（照着文档改会改错地方）—— 改了壁纸轮询节奏、路由分发方式或 todo 字段就顺手把 项目地图 §3.1 与 改造指南 一起更新'
