@@ -1214,3 +1214,102 @@ Test-Case CON-028 '契约' '实现手册（§1–§8 现状章节）的软事实
     ('实现手册 §1–§8 与代码一致：§4.4 路由表全覆盖、§3.3 state 字段与 Write-Js 一致（' + ($actual -join ', ') + '）、§3.3 /scroll.js ' + $sTxt + '、§4.1 EnsureWindow + 行数、§3.1 文件表 + todo.js ' + $tTxt + '、§4.2 三种数据格式、§7 日志轮转 .1')
 } -Hint '症状：照着实现手册 §3.1/§4.1/§4.2/§4.4 改代码会改错地方（字段名 / 文件格式 / 函数名都是几周前的）—— 改壁纸脚本、抽屉结构、数据格式或路由时按项目地图 §7.2 矩阵顺手更新实现手册，别只改 项目地图'
 
+Test-Case CON-029 '契约' '使用手册 / 部署指南的软事实与代码对得上（路由全表 / 文件清单 / 端口源 / 顶栏按钮 / 钩子）' low {
+    # 两份面向使用者的文档同样是手写软事实（§8-43 / §8-64 / §8-65 同族）：
+    #   部署指南 §6 路由一览漏了 /log.js /reload.gif /dbg.gif /iconbuild.gif /icons.gif /audit.gif；
+    #   §2 包内结构漏了 api.js / audit.js / port.js / agent-config.ps1 / wheel-bridge.ps1；
+    #   §7 还教人改 dsh-agent.ps1 的 param([int]$Port)（端口唯一源早已是 agent-config.ps1）；
+    #   §7 还写「抽屉每 5 秒自动重装钩子」（2026-11 起 AHK 不再周期重装钩子）；
+    #   使用手册 §十一 的顶栏按钮名与 BAR_BTNS 的 bls 不一致（原始桌面 / 重新扫描）；
+    #   审计示例写 launch dir / media toggle（实际事件名 launch.new / media.toggle）。
+    # 判据只咬能从代码算出唯一答案的几条，不咬措辞。
+    $root = Get-DshRoot
+    $manual = Read-Raw (Join-Path $root 'docs\使用手册.md')
+    $deploy = Read-Raw (Join-Path $root '给DSH的部署指南.md')
+    $ahk = Read-Raw (Join-Path $root 'drawer\DesktopPage.ahk')
+    $agent = Read-Raw (Join-Path $root 'drawer\dsh-agent.ps1')
+    $media = Read-Raw (Join-Path $root 'wallpaper\media.js')
+    $bad = @()
+
+    # ① 部署指南 §6 路由一览 = $script:ROUTES（双向：不漏 / 不画幻影）
+    $known = @()
+    $i6 = $deploy.IndexOf('## 6. 代理接口一览')
+    $j6 = $deploy.IndexOf('## 7.', $i6)
+    if ($i6 -lt 0 -or $j6 -lt 0) { $bad += '部署指南里找不到 §6 代理接口一览' }
+    else {
+        $sec6 = $deploy.Substring($i6, $j6 - $i6)
+        $t = Contract-RouteTable
+        $known = @($t.Routes | ForEach-Object { $_.TrimEnd('*') })
+        foreach ($r in $known) {
+            $hit = if ($r -eq '/state') { [regex]::IsMatch($sec6, '/state(?![.\w])') } else { ($sec6.IndexOf($r) -ge 0) }
+            if (-not $hit) { $bad += ('部署指南 §6 路由一览漏了 ' + $r) }
+        }
+        foreach ($m in [regex]::Matches($sec6, '/(?:[a-z]+\.(?:gif|js))')) {
+            $r = $m.Value
+            if ($known -notcontains $r) { $bad += ('部署指南 §6 写了路由表里没有的 ' + $r) }
+        }
+    }
+
+    # ② 部署指南 §2 包内结构必须点名所有功能脚本（新增脚本忘了写进包结构会红）
+    $wpJs = @(); $drPs = @()
+    $i2 = $deploy.IndexOf('## 2. 包内结构')
+    $j2 = $deploy.IndexOf('## 3.', $i2)
+    if ($i2 -lt 0 -or $j2 -lt 0) { $bad += '部署指南里找不到 §2 包内结构' }
+    else {
+        $sec2 = $deploy.Substring($i2, $j2 - $i2)
+        $wpJs = @(Get-ChildItem -LiteralPath (Join-Path $root 'wallpaper') -Filter '*.js' -File | Where-Object { $_.Name -notmatch '-data\.js$' } | ForEach-Object { $_.Name })
+        $drPs = @(Get-ChildItem -LiteralPath (Join-Path $root 'drawer') -Filter '*.ps1' -File | ForEach-Object { $_.Name })
+        foreach ($f in @($wpJs + $drPs)) {
+            if ($sec2.IndexOf($f) -lt 0) { $bad += ('部署指南 §2 包内结构漏了 ' + $f) }
+        }
+    }
+
+    # ③ 端口唯一源：部署指南不许再教 param([int]$Port)，必须指向 agent-config.ps1 的 $AgentPort
+    if ($agent.IndexOf("Join-Path `$PSScriptRoot 'agent-config.ps1'") -lt 0) { $bad += '代理源码里找不到 dot-source agent-config.ps1（判据锚点失效）' }
+    if ($deploy.IndexOf('param([int]$Port)') -ge 0) { $bad += '部署指南还教人改 dsh-agent.ps1 的 param([int]$Port)（端口唯一源是 drawer\agent-config.ps1 的 $AgentPort）' }
+    if ($deploy.IndexOf('agent-config.ps1') -lt 0 -or $deploy.IndexOf('$AgentPort') -lt 0) { $bad += '部署指南没写端口唯一源 agent-config.ps1 / $AgentPort' }
+
+    # ④ 钩子不再周期重装（AHK 里没有 SetTimer(RearmHooks)），部署指南不许再写「每 5 秒自动重装钩子」
+    if ($ahk -match 'SetTimer\(\s*RearmHooks') { $bad += 'DesktopPage.ahk 里出现了 SetTimer(RearmHooks ...)（判据锚点失效，文档需重新核对）' }
+    if ($deploy.IndexOf('每 5 秒自动重装钩子') -ge 0) { $bad += '部署指南还写「抽屉每 5 秒自动重装钩子」（2026-11 起不再周期重装；用 summon.cmd / 底缘热区 / 滚轮桥）' }
+
+    # ⑤ 使用手册 §十一 顶栏按钮名 = AHK BAR_BTNS 的 bls
+    $bls = @()
+    $bm = [regex]::Match($ahk, 'bls\s*:=\s*\[([^\]]*)\]')
+    if ($bm.Success) {
+        foreach ($x in [regex]::Matches($bm.Groups[1].Value, '"([^"]+)"')) { $bls += $x.Groups[1].Value }
+    }
+    if ($bls.Count -lt 4) { $bad += 'DesktopPage.ahk 里认不出顶栏按钮表 bls := [...]（判据锚点失效）' }
+    else {
+        $i11 = $manual.IndexOf('## 十一、')
+        $j11 = $manual.IndexOf('## 十二、', $i11)
+        if ($i11 -lt 0 -or $j11 -lt 0) { $bad += '使用手册里找不到 §十一 顶部快捷栏' }
+        else {
+            $sec11 = $manual.Substring($i11, $j11 - $i11)
+            foreach ($lb in $bls) {
+                if ($sec11.IndexOf($lb) -lt 0) { $bad += ('使用手册 §十一 的顶栏按钮表漏了「' + $lb + '」（AHK bls 里是这个标签）') }
+            }
+            if ($sec11.IndexOf('显示桌面图标 / 隐藏桌面图标') -ge 0) { $bad += '使用手册 §十一 还写着旧按钮名「显示桌面图标 / 隐藏桌面图标」（实际标签是「原始桌面」）' }
+        }
+    }
+
+    # ⑥ 审计事件名：AHK 写 launch.new，media.js 写 media.<op>
+    if ($ahk.IndexOf('AuditLog("launch.new"') -lt 0) { $bad += 'DesktopPage.ahk 里找不到 AuditLog("launch.new"（判据锚点失效）' }
+    if ($media.IndexOf("audit('media.' + op") -lt 0) { $bad += "media.js 里找不到 audit('media.' + op（判据锚点失效）" }
+    if ($manual.IndexOf('launch dir ... via=') -ge 0) { $bad += '使用手册还把审计事件写成 launch dir（audit.log 里是 launch.new）' }
+    if ($manual.IndexOf('launch.new') -lt 0) { $bad += '使用手册没写审计事件 launch.new' }
+    if ($manual.IndexOf('[WEB ] media toggle') -ge 0) { $bad += '使用手册的审计示例还写 media toggle（实际是 media.toggle）' }
+    if ($manual.IndexOf('[WEB ] media.toggle') -lt 0) { $bad += '使用手册的审计示例没写 media.toggle' }
+
+    # ⑦ 余额缓存 = 5 分钟（代理 300000ms）↔ 使用手册「约 5 分钟刷新一次」
+    if ($agent -notmatch "Cache-Get 'bal' 300000") { $bad += "代理源码里找不到 Cache-Get 'bal' 300000（判据锚点失效）" }
+    if ($manual.IndexOf('约 5 分钟刷新一次') -lt 0) { $bad += '使用手册没写余额约 5 分钟刷新一次（代理缓存 300 秒）' }
+
+    # ⑧ 部署指南不再写错方向 / hidden.dat 语义
+    if ($deploy.IndexOf('从屏幕底部滑出') -ge 0 -or $deploy.IndexOf('底部滑出图标抽屉') -ge 0) { $bad += '部署指南还写抽屉「从屏幕底部滑出」（实际整屏淡入，顶部快捷栏）' }
+    if ($deploy.IndexOf('鼠标移到屏幕右下角') -ge 0) { $bad += '部署指南还写「鼠标移到屏幕右下角」触发抽屉（实际是任务栏上方 40px 的整条底缘带）' }
+    if ($deploy.IndexOf('被收进抽屉的桌面图标路径列表') -ge 0) { $bad += '部署指南把 hidden.dat 写反了（它是隐藏黑名单，不是被收进抽屉的列表）' }
+
+    if ($bad.Count -gt 0) { throw ($bad -join '；') }
+    ('部署指南 §6 路由一览覆盖 ' + $known.Count + ' 条路由、§2 包内结构覆盖壁纸 ' + $wpJs.Count + ' 个 JS + 抽屉 ' + $drPs.Count + ' 个 PS1；端口源指向 agent-config.ps1；不再教 5 秒重装钩子；使用手册顶栏按钮名（' + ($bls -join ' / ') + '）与 BAR_BTNS 一致；审计事件 launch.new / media.toggle、余额 5 分钟缓存与代码一致')
+} -Hint '症状：照着部署指南 / 使用手册操作时找不到文件、改错端口位置、以为钩子会自己恢复、或按审计事件名 grep 不到 —— 改了脚本清单 / 路由 / 端口 / 顶栏按钮 / 审计事件就顺手更新这两份文档'
