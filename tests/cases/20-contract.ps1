@@ -1313,3 +1313,50 @@ Test-Case CON-029 '契约' '使用手册 / 部署指南的软事实与代码对�
     if ($bad.Count -gt 0) { throw ($bad -join '；') }
     ('部署指南 §6 路由一览覆盖 ' + $known.Count + ' 条路由、§2 包内结构覆盖壁纸 ' + $wpJs.Count + ' 个 JS + 抽屉 ' + $drPs.Count + ' 个 PS1；端口源指向 agent-config.ps1；不再教 5 秒重装钩子；使用手册顶栏按钮名（' + ($bls -join ' / ') + '）与 BAR_BTNS 一致；审计事件 launch.new / media.toggle、余额 5 分钟缓存与代码一致')
 } -Hint '症状：照着部署指南 / 使用手册操作时找不到文件、改错端口位置、以为钩子会自己恢复、或按审计事件名 grep 不到 —— 改了脚本清单 / 路由 / 端口 / 顶栏按钮 / 审计事件就顺手更新这两份文档'
+
+Test-Case CON-030 '契约' '快捷启动栏加项按 items.tsv 第 2 列（路径）查图标，不拿路径比第一列（名称）' low {
+    # 2026-12-28 查出的真缺陷：dock-add-host.ps1（点「＋」的常驻宿主）与备用单次版 dock-add.ps1
+    # 都用 `$_.StartsWith($f + "`t")` 去 items.tsv 里找图标 —— 那是拿「路径 + TAB」比**第一列**，
+    # 而 items.tsv 四列是 名称<TAB>路径<TAB>图标PNG<TAB>类型（Build-IconCache.ps1 写）。永远匹配不上：
+    #   ① 每加一项都白跑一次 Build-IconCache.ps1 -AddPath（Add-Type 编译要几秒，卡住宿主循环）；
+    #   ② 新加的项 icon 恒为空 → dock.txt 第三列空 → 壁纸快捷启动格只画一个「·」没有图标。
+    # 判据：静态（两脚本都不许再用 StartsWith 比行首、必须按第 2 列比对）+ 函数级活体（把
+    # Find-ItemIcon 取出来在临时 items.tsv 上真跑：命中 / 大小写 / 文件夹 / 查不到 / 有行但图标空）。
+    $root = Get-DshRoot
+    $bad = @()
+    foreach ($rel in @('drawer\dock-add-host.ps1', 'drawer\dock-add.ps1')) {
+        $src = Read-Raw (Join-Path $root $rel)
+        if ($src.IndexOf('StartsWith($f + "`t")') -ge 0) { $bad += ($rel + ' 还在拿「行首 == 路径 + TAB」查 items.tsv（第一列是名称，永远匹配不上）') }
+        if ($src -notmatch 'function Find-ItemIcon\(\[string\]\$path\)') { $bad += ($rel + ' 没有 Find-ItemIcon（按路径列查图标）'); continue }
+        $fn = [regex]::Match($src, '(?s)function Find-ItemIcon.*?\r?\n\}')
+        if (-not $fn.Success) { $bad += ($rel + ' 里取不出 Find-ItemIcon 函数体'); continue }
+        if ($fn.Value -notmatch '\$cols\[1\]\s*-eq\s*\$path') { $bad += ($rel + ' 的 Find-ItemIcon 没按第 2 列（路径）比对') }
+        if ($fn.Value -notmatch 'GetFileName\(\$cols\[2\]\)') { $bad += ($rel + ' 的 Find-ItemIcon 没从第 3 列取图标文件名') }
+        # 活体：临时 items.tsv（与 Build-IconCache 的真实列序一致）
+        $tmp = Join-Path $env:TEMP ('dsh_dockicon_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        [void](New-Item -ItemType Directory -Path $tmp -Force)
+        try {
+            $tsv = Join-Path $tmp 'items.tsv'
+            $rows = @(
+                "Notepad`tC:\Apps\notepad.exe`tC:\icons\abc123.png`tfile",
+                "Folder`tC:\Apps\Folder`tC:\icons\def456.png`tfolder",
+                "NoIcon`tC:\Apps\noicon.exe`t`tfile"
+            )
+            [System.IO.File]::WriteAllLines($tsv, [string[]]$rows, (New-Object System.Text.UTF8Encoding($false)))
+            . ([scriptblock]::Create($fn.Value))
+            $i1 = Find-ItemIcon 'C:\Apps\notepad.exe'
+            if ($i1 -ne 'abc123.png') { $bad += ($rel + ' 活体：按路径查不到图标（得到「' + $i1 + '」）') }
+            $i2 = Find-ItemIcon 'c:\apps\NOTEPAD.EXE'
+            if ($i2 -ne 'abc123.png') { $bad += ($rel + ' 活体：大小写不同就查不到（得到「' + $i2 + '」）') }
+            $i3 = Find-ItemIcon 'C:\Apps\Folder'
+            if ($i3 -ne 'def456.png') { $bad += ($rel + ' 活体：文件夹查不到图标（得到「' + $i3 + '」）') }
+            $i4 = Find-ItemIcon 'C:\Apps\missing.exe'
+            if ($null -ne $i4) { $bad += ($rel + ' 活体：清单里没有的路径应返回 $null（得到「' + $i4 + '」）') }
+            $i5 = Find-ItemIcon 'C:\Apps\noicon.exe'
+            if ($null -eq $i5 -or $i5 -ne '') { $bad += ($rel + ' 活体：有行但图标列为空应返回空串（得到「' + $i5 + '」）') }
+        } catch { $bad += ($rel + ' Find-ItemIcon 活体跑挂了：' + $_.Exception.Message) }
+        finally { try { [System.IO.Directory]::Delete($tmp, $true) } catch { } }
+    }
+    if ($bad.Count -gt 0) { throw ($bad -join '；') }
+    '两处（dock-add-host.ps1 / dock-add.ps1）都按 items.tsv 第 2 列（路径）查图标，活体五形态通过（命中 / 大小写 / 文件夹 / 查不到 / 图标为空）'
+} -Hint '症状：点快捷启动栏「＋」加进来的项在壁纸里只显示一个「·」没有图标，且每次加项都卡几秒 —— 改 items.tsv 列序或加项脚本时同步'

@@ -5,6 +5,25 @@ $root = Join-Path $env:LOCALAPPDATA 'DesktopPage'
 $dock = Join-Path $root 'dock.txt'
 $tsv  = Join-Path $root 'items.tsv'
 
+function Find-ItemIcon([string]$path) {
+    # 从 items.tsv 查一个路径对应的图标文件名：找不到该路径返回 $null，有行但图标列为空返回 ''。
+    # items.tsv 四列：名称<TAB>路径<TAB>图标PNG<TAB>类型（Build-IconCache.ps1 生成）。
+    # 2026-12-28 之前这里是拿「行首 == 路径 + TAB」去比第一列（名称），永远匹配不上：
+    # 每加一项都要白跑一次 Build-IconCache -AddPath（Add-Type 编译要几秒，把宿主循环卡住），
+    # 而且新加的项 icon 恒为空 —— 壁纸快捷启动格只画一个「·」。改成按第 2 列（路径）比对。
+    if (-not (Test-Path $tsv)) { return $null }
+    foreach ($ln in [System.IO.File]::ReadAllLines($tsv, [Text.Encoding]::UTF8)) {
+        if (-not $ln) { continue }
+        $cols = $ln.Split("`t")
+        if ($cols.Length -lt 3) { continue }
+        if ($cols[1] -eq $path) {
+            if ($cols[2]) { return [System.IO.Path]::GetFileName($cols[2]) }
+            return ''
+        }
+    }
+    return $null
+}
+
 $dlg = New-Object System.Windows.Forms.OpenFileDialog
 $dlg.Title = '选择要加入快捷启动栏的程序（可多选，最多 6 个）'
 $dlg.Multiselect = $true
@@ -37,18 +56,12 @@ foreach ($f in $dlg.FileNames) {
     foreach ($r in $rows) { if ($r.StartsWith($f + '|')) { $dup = $true } }
     if ($dup) { continue }
 
-    $icon = ''
-    $hit = $null
-    if (Test-Path $tsv) {
-        $hit = @(Get-Content $tsv -Encoding UTF8 | Where-Object { $_.StartsWith($f + "`t") }) | Select-Object -First 1
-    }
-    if (-not $hit) {
+    $icon = Find-ItemIcon $f
+    if ($null -eq $icon) {
         & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'Build-IconCache.ps1') -AddPath $f | Out-Null
-        if (Test-Path $tsv) {
-            $hit = @(Get-Content $tsv -Encoding UTF8 | Where-Object { $_.StartsWith($f + "`t") }) | Select-Object -First 1
-        }
+        $icon = Find-ItemIcon $f
     }
-    if ($hit) { $icon = [System.IO.Path]::GetFileName((($hit -split "`t")[2])) }
+    if ($null -eq $icon) { $icon = '' }
     $name = [System.IO.Path]::GetFileNameWithoutExtension($f)
     $rows += ($f + '|' + $name + '|' + $icon)
 }
