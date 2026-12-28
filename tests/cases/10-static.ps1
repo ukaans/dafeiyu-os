@@ -974,3 +974,40 @@ Test-Case STA-025 '静态' 'Nominatim 连续失败要熔断（不再每 15 分�
 
     '三次失败熔断 60 分钟、熔断期零请求零日志、到点只放一次探测、恢复即复位；五形态活体验过'
 } -Hint '症状：wxmon.log 每小时 4 行 `reverse-geo(nominatim) failed: 操作超时`，真正的 `weather: fetch failed` 被埋在中间；每 15 分钟白等 6 秒'
+
+Test-Case STA-026 '静态' '位置重解析失败后的重试间隔是 LOC_RETRY，不是反过来推到 LOC_TTL+LOC_RETRY' low {
+    # 2026-12-29：wxmon.ps1 位置重解析失败分支原来写的是
+    #   $locAt = [DateTime]::UtcNow.AddSeconds($LOC_TTL - $LOC_RETRY)   # 正向 +600
+    # 而主循环判据是 ([DateTime]::UtcNow - $locAt).TotalSeconds -gt $LOC_TTL（900）：
+    #   偏移 +600 把「重试窗口」推到失败后 600+900=1500 秒（约 25 分钟）才打开，
+    #   而不是注释/设计的「失败后 LOC_RETRY=300 秒再试」。真机证据：wxmon.log
+    #   2026-12-07 22:10:27 loc: resolve failed → 22:35:28 又一条，间隔正好 1501 秒。
+    # 判据：
+    #   ① 静态 —— 失败分支里重算 $locAt 的那一行必须存在（锚点：下一行是 loc: resolve failed 日志），
+    #      且不许再是原来的正向偏移 $LOC_TTL - $LOC_RETRY；
+    #   ② 活体 —— 把那一行的 AddSeconds(...) 实参抽出来，代入 LOC_TTL/LOC_RETRY 常量真求值，
+    #      再按主循环判据模拟：偏移必须为负（往回推），重试窗口要在 LOC_RETRY 秒内打开，
+    #      且不能靠「推到过去很远」让条件恒成立（窗口要在 0 秒之后才打开）。
+    $t = Read-Raw (Join-Path (Get-DshRoot) 'drawer\wxmon.ps1')
+    if ($t -notmatch '\$LOC_TTL\s*=\s*(\d+)') { throw '找不到 LOC_TTL 常量' }
+    $ttl = [int]$Matches[1]
+    if ($t -notmatch '\$LOC_RETRY\s*=\s*(\d+)') { throw '找不到 LOC_RETRY 常量' }
+    $retry = [int]$Matches[1]
+    if ($ttl -le 0 -or $retry -le 0 -or $retry -ge $ttl) { throw ('LOC_TTL=' + $ttl + ' / LOC_RETRY=' + $retry + ' 不合理（重试必须早于正常 TTL）') }
+
+    $m = [regex]::Match($t, '(?m)^\s*\$locAt\s*=\s*\[DateTime\]::UtcNow\.AddSeconds\((.+)\)\s*\r?\n\s*Write-WxLog\s*\(\s*''loc: resolve failed, keep')
+    if (-not $m.Success) { throw '找不到「位置重解析失败」分支里重算 $locAt 的那一行（锚点：下一行是 loc: resolve failed, keep 日志）' }
+    $expr = $m.Groups[1].Value.Trim()
+    if ($expr -match '^\$LOC_TTL\s*-\s*\$LOC_RETRY$') {
+        throw ('失败后的 $locAt 被往后推（AddSeconds(' + $expr + ') = +' + ($ttl - $retry) + 's）：重试窗口要等 ' + ($ttl + $ttl - $retry) + ' 秒才打开，不是 LOC_RETRY=' + $retry + ' 秒')
+    }
+
+    # 活体：代入常量求偏移，再按主循环判据 (> LOC_TTL) 推「重试窗口什么时候才打开」
+    $sb = [scriptblock]::Create('$LOC_TTL = ' + $ttl + '; $LOC_RETRY = ' + $retry + '; return (' + $expr + ')')
+    $off = [double](& $sb)
+    if ($off -ge 0) { throw ('失败后的 $locAt 没有往回推（偏移 ' + $off + 's）—— 重试会被推到 TTL 之后') }
+    $windowAt = $ttl + $off
+    if ($windowAt -gt $retry) { throw ('重试窗口在失败后 ' + $windowAt + ' 秒才打开（应不超过 LOC_RETRY=' + $retry + ' 秒）；偏移 ' + $off + 's') }
+    if ($windowAt -le 0) { throw ('偏移 ' + $off + 's 把窗口推到了 0 秒以前 —— 判据恒成立，等于每轮都重解析') }
+    '失败后重试窗口约 ' + $windowAt + ' 秒打开（LOC_RETRY=' + $retry + 's / 偏移 ' + $off + 's）'
+} -Hint '2026-12-29：位置重解析失败一次要等约 25 分钟（LOC_TTL+LOC_RETRY=1500s）才重试，而不是 LOC_RETRY=300s'

@@ -429,7 +429,11 @@ while ($true) {
             Save-Loc $loc
             $locAt = [DateTime]::UtcNow
         } else {
-            $locAt = [DateTime]::UtcNow.AddSeconds($LOC_TTL - $LOC_RETRY)
+            # 2026-12-29：这里原来写成 AddSeconds($LOC_TTL - $LOC_RETRY)（+600）—— 把「下次再试」的
+            # 时间点往后推，主循环判据 (UtcNow - locAt) > LOC_TTL 于是要等 600+900=1500 秒（约 25 分钟）
+            # 才重试一次（wxmon.log 12-07 22:10:27 → 22:35:28 正好 1501s），而不是 LOC_RETRY=300 秒。
+            # 往回推 $LOC_TTL - $LOC_RETRY（-600）：失败后 300 秒判据即成立，下一轮（≤300s）就重试。
+            $locAt = [DateTime]::UtcNow.AddSeconds(-($LOC_TTL - $LOC_RETRY))
             Write-WxLog ('loc: resolve failed, keep ' + $loc.city)
         }
         $city = $loc.city
