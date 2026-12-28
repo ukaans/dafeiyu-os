@@ -17,7 +17,7 @@ if ($Port -le 0) { $Port = 17433 }
 #    · *.js  → 返回 window.__XXX=... 的一段脚本，页面用 <script src> 加载
 #    · *.gif → 返回 1x1 透明 GIF 作为信标，页面用 <img src> 触发动作
 #  路由表：
-#    /state.js | /state ← window.__DSH_STATE {web,busy,bal,drawer,lines[],sig,err,reload,dbg}
+#    /state.js | /state ← window.__DSH_STATE {web,scroll,busy,bal,drawer,drawerUp,lines[],sig,err,dbg}
 #    /log.js            ← window.__DSH_LOG（整段 dsh-run.log，供页面渲染会话气泡）
 #    /run.gif?t=        ← 让 DSH 跑一条指令（headless；stdout→dsh-run.log，stderr→dsh-run.err.log）
 #    /launch.gif        ← DSH 没在跑时启动它
@@ -93,7 +93,10 @@ try {
     $pf = Join-Path $appDir 'agent-port.txt'
     $pv = [string]$Port
     if (-not (Test-Path $pf) -or ([System.IO.File]::ReadAllText($pf)).Trim() -ne $pv) {
-        [System.IO.File]::WriteAllText($pf, $pv, (New-Object System.Text.UTF8Encoding($false)))
+        # 2026-12-24：与下面 port.js 同一套 tmp + 原子覆盖（原来直写；AHK 启动读它，读到截断会退回默认端口）
+        $pft = $pf + '.tmp'
+        [System.IO.File]::WriteAllText($pft, $pv, (New-Object System.Text.UTF8Encoding($false)))
+        Move-Item -LiteralPath $pft -Destination $pf -Force -ErrorAction Stop
     }
 } catch { }
 if ($wallDir) {
@@ -1198,10 +1201,14 @@ function Get-NeteaseMedia {
         $pos = Update-NePos ($song + '|' + $artist) $playing $dur
         if ((([DateTime]::UtcNow) - $script:neSaveTs).TotalSeconds -gt 5) {
             $script:neSaveTs = [DateTime]::UtcNow
+            # 2026-12-24：media-pos.json 也改 tmp + 原子覆盖（原来直写，掉电/被杀可能留半截 JSON，
+            # 重启后 Load 解析失败等于进度归零；与 wx-loc.json 同一套判据）
+            $neTmp = $script:neStateFile + '.tmp'
             try {
                 $obj = @{ track = ($song + '|' + $artist); pos = $pos; ts = ([DateTime]::UtcNow.ToString('o')); playing = [int]$playing } | ConvertTo-Json -Compress
-                [System.IO.File]::WriteAllText($script:neStateFile, $obj, (New-Object System.Text.UTF8Encoding($false)))
-            } catch { }
+                [System.IO.File]::WriteAllText($neTmp, $obj, (New-Object System.Text.UTF8Encoding($false)))
+                Move-Item -LiteralPath $neTmp -Destination $script:neStateFile -Force -ErrorAction Stop
+            } catch { try { [System.IO.File]::Delete($neTmp) } catch { } }
         }
         $o.ok = 1
         $o.title = $song
@@ -1692,10 +1699,18 @@ function Invoke-DbgGif($ctx, $query) {
 
 # ---- GET /reload.gif ← 写 page-reload.txt，壁纸页下一次 /scroll.js 时软重载（重插 dsh.js?hot=） ----
 function Invoke-ReloadGif($ctx, $query) {
+    # 2026-12-24：令牌改 tmp + Move-Item -Force 原子覆盖（原来直写 = 先截成 0 字节再补齐）。
+    # page-reload.txt 的「有没有令牌」只看内容（Get-ReloadToken，空 = 0），读到截断/空文件不会
+    # 误触发重载，但这一次热重载会被静默吞掉；与 summon.cmd / panel-rect.txt 同一套落盘约定。
+    $rt = $reloadFile + '.tmp'
     try {
-        [System.IO.File]::WriteAllText($reloadFile, [string][long]$script:clock.ElapsedMilliseconds, (New-Object System.Text.UTF8Encoding($false)))
+        [System.IO.File]::WriteAllText($rt, [string][long]$script:clock.ElapsedMilliseconds, (New-Object System.Text.UTF8Encoding($false)))
+        Move-Item -LiteralPath $rt -Destination $reloadFile -Force -ErrorAction Stop
         Agent-Log 'reload: token written'
-    } catch { Agent-Log ('reload: failed ' + $_.Exception.Message) }
+    } catch {
+        try { [System.IO.File]::Delete($rt) } catch { }
+        Agent-Log ('reload: failed ' + $_.Exception.Message)
+    }
     Write-Raw $ctx $gif 'image/gif'
 }
 

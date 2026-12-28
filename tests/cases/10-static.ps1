@@ -544,6 +544,22 @@ Test-Case STA-022 '静态' '游戏守卫在跑时不补抽屉（SessionGuard 热
         throw '守卫标记的陈旧判据不是「$guardAge -lt 120 → $guardActive = $true」：守卫死后抽屉会永久不被补起'
     }
 
+    # ①b 睡眠唤醒（2026-12-21）：游戏开着睡过去时标记停在睡前（>120s），醒来 ensure-all 若抢在
+    # 守卫下一次刷标记之前跑，不许把「游戏还在跑」当成「守卫已死」去补抽屉（反作弊连坐）。
+    # 判据与其余唤醒宽限同构：只认「标记年龄 > 距上次唤醒」这一可证伪的半边 + 180 秒上界；
+    # 没有唤醒证据（-1）或醒来已超过上界仍陈旧 → 不许宽限（守卫真死了抽屉要能自愈）。
+    $gA = $ens.IndexOf('# >>> SessionGuard patch A >>>')
+    $gB = $ens.IndexOf('# <<< SessionGuard patch A <<<')
+    if ($gA -lt 0 -or $gB -le $gA) { throw '找不到 patch A 段（守卫判据被整段删了？）' }
+    $segA = $ens.Substring($gA, $gB - $gA)
+    $segACode = (($segA -split "`r?`n") | Where-Object { $_.TrimStart() -notlike '#*' }) -join "`n"
+    if ($segACode -notmatch 'Get-ResumeAgeSec') { throw '守卫标记判据没认睡眠唤醒（醒来若抢在守卫刷新前跑，会把游戏中的抽屉补起来）' }
+    if ($segACode -notmatch 'Test-PredatesWake\s+\(\[int\]\$guardAge\)\s+\$guardWakeAge\s+\$killWakeGraceSec') { throw '守卫标记的唤醒宽限没走统一判据 / 没叠 180 秒上界' }
+    $pIdx = $segACode.IndexOf('Test-PredatesWake')
+    $pAfter = $segACode.Substring($pIdx, [Math]::Min(400, $segACode.Length - $pIdx))
+    if ($pAfter -notmatch '\$guardActive\s*=\s*\$true') { throw '唤醒宽限分支里没有把 $guardActive 置真（补了判据却没生效）' }
+    if ($segACode -notmatch 'predates the wake') { throw '守卫标记的唤醒宽限没有留痕（事后看不出这轮为什么没补抽屉）' }
+
     # ② 守卫分支里只许记日志；拉起抽屉的代码必须在它之后的 elseif 里
     $act = $ens.IndexOf('if ($guardActive)')
     if ($act -lt 0) { throw 'ensure-all 没有 $guardActive 分支（守卫在跑时仍会把 AutoHotkey 拉起来）' }
@@ -562,11 +578,25 @@ Test-Case STA-022 '静态' '游戏守卫在跑时不补抽屉（SessionGuard 热
     if ($blk2.IndexOf('Stop-Process') -lt 0) { throw '守卫假死时没有先杀掉旧进程就重拉' }
     if ($blk2.IndexOf('SessionGuard start FAILED') -lt 0) { throw '守卫重拉失败没有留痕' }
 
-    # ④ 行为：把 patch A 段取出来，用桩函数在沙箱里跑两种情形（不碰真实进程、不碰真实记号文件）
+    # ④ 行为：把 patch A 段取出来，用桩函数在沙箱里跑（不碰真实进程、不碰真实记号文件）；
+    # 判据函数与宽限值从源码里原样抽，不在用例里另写一份。
     $mA = $ens.IndexOf('# >>> SessionGuard patch A >>>')
     $mB = $ens.IndexOf('# <<< SessionGuard patch A <<<')
     if ($mA -lt 0 -or $mB -le $mA) { throw '找不到 patch A 段（守卫判据被整段删了？）' }
     $seg = $ens.Substring($mA, $mB - $mA)
+    $hi = $ens.IndexOf('function Test-PredatesWake')
+    if ($hi -lt 0) { throw '找不到 Test-PredatesWake（守卫标记的唤醒宽限没处验行为）' }
+    $depth = 0; $he = -1; $seen = $false
+    for ($i = $hi; $i -lt $ens.Length; $i++) {
+        $ch = $ens[$i]
+        if ($ch -eq '{') { $depth++; $seen = $true }
+        elseif ($ch -eq '}') { $depth--; if ($seen -and $depth -eq 0) { $he = $i; break } }
+    }
+    if ($he -lt 0) { throw 'Test-PredatesWake 花括号不配对（抽不出来就没法验行为）' }
+    $helper = $ens.Substring($hi, $he - $hi + 1)
+    $gm = [regex]::Match($ens, '(?m)^\$killWakeGraceSec\s*=\s*(\d+)\s*$')
+    if (-not $gm.Success) { throw '取不到 $killWakeGraceSec 的值' }
+    $graceVal = [int]$gm.Groups[1].Value
     $tmp = Join-Path $env:TEMP ('dsh_guard_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
     [void](New-Item -ItemType Directory -Path $tmp -Force)
     try {
@@ -578,29 +608,64 @@ $appDir = '__SAND__'
 function Log([string]$m) { [IO.File]::AppendAllText('__OUT__', 'log:' + $m + "`n") }
 function DrawerAlive { return $false }
 function StartHidden([string]$exe, $a) { [IO.File]::AppendAllText('__OUT__', 'start' + "`n") }
+function Get-ResumeAgeSec { return [int]$global:__dshGuardWake }
+$killWakeGraceSec = __GRACE__
 $ahkExe = Join-Path $appDir 'stub.exe'
 $ahkScript = Join-Path $appDir 'stub.ahk'
-'@ -replace '__SAND__', $tmp -replace '__OUT__', $out
+__HELPER__
+'@
+        $head = $head.Replace('__SAND__', $tmp).Replace('__OUT__', $out).Replace('__GRACE__', [string]$graceVal).Replace('__HELPER__', $helper)
         $runner = [scriptblock]::Create($head + $seg)
+        try {
+            # 情形一：守卫在跑（标记新鲜）→ 一次都不许启动，只记 skipped
+            $global:__dshGuardWake = 30
+            [IO.File]::WriteAllText((Join-Path $tmp 'game-guard.on'), '')
+            & $runner
+            $c1 = [IO.File]::ReadAllText($out)
+            if ($c1 -match '(?m)^start$') { throw ('守卫标记新鲜时仍然启动了抽屉：' + $c1) }
+            if ($c1 -notmatch 'game guard active, skipped') { throw ('守卫活跃时没有记 skipped 日志：' + $c1) }
 
-        # 情形一：守卫在跑（标记新鲜）→ 一次都不许启动，只记 skipped
-        [IO.File]::WriteAllText((Join-Path $tmp 'game-guard.on'), '')
-        & $runner
-        $c1 = [IO.File]::ReadAllText($out)
-        if ($c1 -match '(?m)^start$') { throw ('守卫标记新鲜时仍然启动了抽屉：' + $c1) }
-        if ($c1 -notmatch 'game guard active, skipped') { throw ('守卫活跃时没有记 skipped 日志：' + $c1) }
+            # 情形一b：标记停在睡前（5000s 前）+ 刚醒 30 秒 → 仍须按守卫在跑处理、零启动（反作弊）
+            $global:__dshGuardWake = 30
+            $gmF = Join-Path $tmp 'game-guard.on'
+            (Get-Item -LiteralPath $gmF).LastWriteTime = (Get-Date).AddSeconds(-5000)
+            [IO.File]::WriteAllText($out, '')
+            & $runner
+            $c1b = [IO.File]::ReadAllText($out)
+            if ($c1b -match '(?m)^start$') { throw ('睡眠唤醒后标记停在睡前仍补起了抽屉（游戏中会被反作弊连坐）：' + $c1b) }
+            if ($c1b -notmatch 'predates the wake') { throw ('唤醒宽限没留痕（看不出这轮为何没补抽屉）：' + $c1b) }
+            if ($c1b -notmatch 'game guard active, skipped') { throw ('唤醒宽限置了 $guardActive 却没走 skipped 分支：' + $c1b) }
 
-        # 情形二：守卫已死（标记不在）→ 必须恰好补起一次
-        [IO.File]::Delete((Join-Path $tmp 'game-guard.on'))
-        [IO.File]::WriteAllText($out, '')
-        & $runner
-        $c2 = [IO.File]::ReadAllText($out)
-        if (([regex]::Matches($c2, '(?m)^start$')).Count -ne 1) { throw ('守卫不在时没有恰好补起一次抽屉：' + $c2) }
+            # 情形一c：醒够久（5000 秒）标记仍陈旧 → 宽限必须有上界，照旧补起一次（守卫真死了要能自愈）
+            $global:__dshGuardWake = 5000
+            [IO.File]::WriteAllText($out, '')
+            & $runner
+            $c1c = [IO.File]::ReadAllText($out)
+            if (([regex]::Matches($c1c, '(?m)^start$')).Count -ne 1) { throw ('醒够久后守卫标记仍陈旧却没有补起抽屉（守卫真死了抽屉永远不回）：' + $c1c) }
+            if ($c1c -match 'predates the wake') { throw ('醒够久后还在吃宽限（宽限没有上界）：' + $c1c) }
+
+            # 情形一d：拿不到唤醒证据（-1）→ 不许宽限（可证伪的那一半），照旧补起一次
+            $global:__dshGuardWake = -1
+            [IO.File]::WriteAllText($out, '')
+            & $runner
+            $c1d = [IO.File]::ReadAllText($out)
+            if (([regex]::Matches($c1d, '(?m)^start$')).Count -ne 1) { throw ('拿不到唤醒证据时被宽限遮住了（真守卫死了没人管）：' + $c1d) }
+
+            # 情形二：守卫已死（标记不在）→ 必须恰好补起一次
+            $global:__dshGuardWake = 30
+            [IO.File]::Delete($gmF)
+            [IO.File]::WriteAllText($out, '')
+            & $runner
+            $c2 = [IO.File]::ReadAllText($out)
+            if (([regex]::Matches($c2, '(?m)^start$')).Count -ne 1) { throw ('守卫不在时没有恰好补起一次抽屉：' + $c2) }
+        } finally {
+            Remove-Variable -Name __dshGuardWake -Scope Global -ErrorAction SilentlyContinue
+        }
     } finally {
         try { [System.IO.Directory]::Delete($tmp, $true) } catch { }
     }
 
-    '守卫新鲜时 0 次启动、只记 skipped；守卫不在时恰好补起 1 次；自愈按 60s 心跳判假死且在 Test-Path 闸内（静态 + 沙箱活体）'
+    '守卫新鲜时 0 次启动、只记 skipped；守卫不在时恰好补起 1 次；睡眠唤醒后标记停在睡前时按仍在守卫处理（不补抽屉），醒够久 / 无唤醒证据仍照旧自愈；自愈按 60s 心跳判假死且在 Test-Path 闸内（静态 + 沙箱五形态）'
 } -Hint '2026-11-15 13:32 写进运行目录的热补丁没进仓库；这段一旦丢了，玩游戏时 AutoHotkey 会被反作弊连坐（2026-11-17 入库并加锁）'
 
 Test-Case STA-023 '静态' '反查城市有第二家兜底（Nominatim 常年超时不再一票否决）' medium {

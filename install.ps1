@@ -103,7 +103,12 @@ if ($DryRun) {
         $p = Join-Path $InstallDir $empty
         if (-not (Test-Path $p)) { New-Item -ItemType File -Path $p -Force | Out-Null }
     }
-    [System.IO.File]::WriteAllText((Join-Path $InstallDir 'agent-port.txt'), "$agentPort", (New-Object System.Text.UTF8Encoding($false)))
+    # 2026-12-24：端口生成物改 tmp + Move-Item -Force 原子覆盖（与代理/§5 约定一致，
+    # 原来直写；AHK 启动与壁纸 <script src> 都会读，读到半截会退回默认端口/无端口）
+    $portTxt = Join-Path $InstallDir 'agent-port.txt'
+    $portTmp = $portTxt + '.tmp'
+    [System.IO.File]::WriteAllText($portTmp, "$agentPort", (New-Object System.Text.UTF8Encoding($false)))
+    Move-Item -LiteralPath $portTmp -Destination $portTxt -Force
     Say "  抽屉文件已就位"
 }
 
@@ -115,7 +120,10 @@ if ($lib) {
     } else {
         New-Item -ItemType Directory -Path $wallDest -Force | Out-Null
         Copy-Item (Join-Path $wallSrc '*') $wallDest -Recurse -Force
-        [System.IO.File]::WriteAllText((Join-Path $wallDest 'port.js'), ('window.__DSH_AGENT_PORT=' + $agentPort + ';'), (New-Object System.Text.UTF8Encoding($false)))
+        $portJs = Join-Path $wallDest 'port.js'
+        $portJsTmp = $portJs + '.tmp'
+        [System.IO.File]::WriteAllText($portJsTmp, ('window.__DSH_AGENT_PORT=' + $agentPort + ';'), (New-Object System.Text.UTF8Encoding($false)))
+        Move-Item -LiteralPath $portJsTmp -Destination $portJs -Force
         Say ("  壁纸文件已就位：" + $wallDest)
     }
 }

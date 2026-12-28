@@ -926,8 +926,10 @@ Test-Case CON-025 '契约' '用例条数与文档对齐（含根目录入口文�
         }
     }
 
-    $noDoc = @($ids | Where-Object { $readme.IndexOf('| ' + $_ + ' |') -lt 0 })
-    if ($noDoc.Count -gt 0) { throw ('这些用例在 tests\README.md 的清单里没有一行：' + ($noDoc -join '、')) }
+    # 2026-12-26：改成「必须独占一行」—— 12-25 加 CON-027 时把 CON-026 与 CON-027 拼进了同一行（`|| CON-027 |`），
+    # 旧写法 `IndexOf('| CON-027 |')` 照样命中，渲染出来的表格却少了一行。
+    $noDoc = @($ids | Where-Object { -not [regex]::IsMatch($readme, '(?m)^\|\s*' + [regex]::Escape($_) + '\s*\|') })
+    if ($noDoc.Count -gt 0) { throw ('这些用例在 tests\README.md 的清单里没有独占一行（被拼进别的行也算缺）：' + ($noDoc -join '、')) }
 
     ('实际 ' + $actual + ' 条 = README 合计 = README 六个分节小计 = 项目地图 §0/§4.1 = 根目录 README/改造指南；' + $actual + ' 个编号在 README 清单里都有行')
 } -Hint '症状：项目地图说「101 条用例」而实际 106 条 —— 数字漂了不影响退出码，但按文档点进去跑的人会对不上'
@@ -973,3 +975,388 @@ Test-Case CON-026 '契约' '数据文件表的写者列与代码对得上（脚�
     if ($bad.Count -gt 0) { throw ($bad -join '；') }
     ('§5 里点名脚本的 ' + $checked + ' 处写者与代码对得上（另 ' + $skipped + ' 行写者写成「代理 / AHK / 三端」这类，不做代码比对）')
 } -Hint '症状：照着 §5 的「写者」列去 grep，找不到那个脚本 / 脚本里根本不写这个文件 —— 说明表过期了（文件改名或写者换代）'
+
+
+Test-Case CON-027 '契约' '入口文档的软事实与代码对得上（轮询节奏 / 路由表驱动 / todo 字段）' low {
+    # 入口文档里的数字与函数名是「软事实」：改代码不会让它们跟着变，也没有任何编译期检查
+    # （§8-43 的用例条数停在 54、§8-64 的 80ms / {t,on} / CreateDrawer() / switch 分发都是这么烂掉的）。
+    # 判据只咬「能从代码里算出唯一正确答案」的那几条，不咬措辞：
+    #   ① 壁纸轮询节奏 —— 代码是 dsh.js 的 after(40, scrollPoll) / every(1200, poll) / every(1500, dockPoll)
+    #      与 media.js 的 schedule(1500)；文档在 项目地图 §3.1 的四行与 改造指南 §3 的 scrollPoll() 行、§6 的稳态请求行；
+    #   ② 代理路由是表驱动（$script:ROUTES / $script:ROUTES_PREFIX）—— 改造指南 §4.1 不许再教 if ($path -eq ...) 链；
+    #   ③ todo-data.js 的条目字段是 {t, d} —— 改造指南 §2.3 不许再写 {t,on}。
+    $root = Get-DshRoot
+    $dsh = Read-Raw (Join-Path $root 'wallpaper\dsh.js')
+    $media = Read-Raw (Join-Path $root 'wallpaper\media.js')
+    $agent = Read-Raw (Join-Path $root 'drawer\dsh-agent.ps1')
+    $map = Read-Raw (Join-Path $root 'docs\项目地图.md')
+    $guide = Read-Raw (Join-Path $root '改造指南.md')
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+
+    $scrollMs = 0; $stateMs = 0; $dockMs = 0; $mediaMs = 0
+    if ($dsh -match 'after\((\d+),\s*scrollPoll\)') { $scrollMs = [int]$matches[1] }
+    if ($dsh -match 'every\((\d+),\s*poll\)') { $stateMs = [int]$matches[1] }
+    if ($dsh -match 'every\((\d+),\s*dockPoll\)') { $dockMs = [int]$matches[1] }
+    $mi = $media.IndexOf("jsonp('/media.js'")
+    if ($mi -ge 0 -and $media.Substring($mi, [Math]::Min(400, $media.Length - $mi)) -match 'schedule\((\d+)\)') { $mediaMs = [int]$matches[1] }
+    if ($scrollMs -le 0 -or $stateMs -le 0 -or $dockMs -le 0 -or $mediaMs -le 0) {
+        throw ('壁纸轮询节奏在代码里认不出来（scroll=' + $scrollMs + ' state=' + $stateMs + ' dock=' + $dockMs + ' media=' + $mediaMs + '）—— 判据锚点失效了，先看 dsh.js / media.js 的写法')
+    }
+    $scrollTxt = ([string]$scrollMs) + 'ms'
+    $stateTxt = ([double]$stateMs / 1000).ToString('0.###', $inv) + 's'
+    $dockTxt = ([double]$dockMs / 1000).ToString('0.###', $inv) + 's'
+    $mediaTxt = ([double]$mediaMs / 1000).ToString('0.###', $inv) + 's'
+    $bad = @()
+
+    # ① 项目地图 §3.1 的四行
+    $i = $map.IndexOf('### 3.1 拉数据')
+    $j = if ($i -ge 0) { $map.IndexOf('### 3.2', $i) } else { -1 }
+    if ($i -lt 0 -or $j -lt 0) { $bad += '项目地图里找不到 §3.1 拉数据' }
+    else {
+        $rows = @($map.Substring($i, $j - $i) -split "`r?`n")
+        foreach ($p in @(
+                @{ r = '/state.js'; v = ('每 ' + $stateTxt) },
+                @{ r = '/dock.js'; v = ('每 ' + $dockTxt) },
+                @{ r = '/scroll.js'; v = ('每 ' + $scrollTxt) },
+                @{ r = '/media.js'; v = ('每 ' + $mediaTxt) })) {
+            $row = @($rows | Where-Object { $_ -match ('^\|\s*`' + [regex]::Escape($p.r) + '`') })
+            if ($row.Count -eq 0) { $bad += ('项目地图 §3.1 找不到 ' + $p.r + ' 那一行'); continue }
+            if ($row[0].IndexOf($p.v) -lt 0) { $bad += ('项目地图 §3.1 的 ' + $p.r + ' 行没写「' + $p.v + '」（代码就是这个节奏）') }
+        }
+    }
+
+    # ① 改造指南 §3 的 scrollPoll() 行 + §6 的稳态请求行
+    $gl = @($guide -split "`r?`n")
+    $sp = @($gl | Where-Object { $_ -match '^\|\s*`scrollPoll\(\)`' })
+    if ($sp.Count -eq 0) { $bad += '改造指南 §3 找不到 scrollPoll() 那一行' }
+    elseif ($sp[0] -notmatch ('(^|[^0-9.])' + [regex]::Escape($scrollTxt))) {
+        $bad += ('改造指南 §3 的 scrollPoll() 行没写 ' + $scrollTxt + '（代码就是这个节奏）')
+    }
+    $st = @($gl | Where-Object { $_.IndexOf('稳态请求') -ge 0 })
+    if ($st.Count -eq 0) { $bad += '改造指南 §6 找不到「稳态请求」那一行' }
+    else {
+        foreach ($p in @(
+                @{ r = '/state.js'; v = $stateTxt },
+                @{ r = '/dock.js'; v = $dockTxt },
+                @{ r = '/scroll.js'; v = $scrollTxt },
+                @{ r = '/media.js'; v = $mediaTxt })) {
+            $m = [regex]::Match($st[0], '`' + [regex]::Escape($p.r) + '`\s+([0-9.]+m?s)')
+            if (-not $m.Success) { $bad += ('改造指南 §6 稳态请求行里没写 ' + $p.r + ' 的节奏'); continue }
+            if ($m.Groups[1].Value -ne $p.v) { $bad += ('改造指南 §6 写 ' + $p.r + ' 是 ' + $m.Groups[1].Value + '，代码是 ' + $p.v) }
+        }
+    }
+
+    # ② 路由表驱动
+    if ($agent.IndexOf('$script:ROUTES = @{') -lt 0 -or $agent.IndexOf('$script:ROUTES_PREFIX = @(') -lt 0) {
+        $bad += '代理源码里找不到 $script:ROUTES / $script:ROUTES_PREFIX —— 判据锚点失效了'
+    }
+    if ($guide.IndexOf('$script:ROUTES') -lt 0) { $bad += '改造指南 §4.1 没提 $script:ROUTES（路由是表驱动的）' }
+    if ($guide.IndexOf('if ($path -eq') -ge 0) { $bad += '改造指南 §4.1 还在教 if ($path -eq ...) 链式分发（代理早已改成表驱动）' }
+    if ($guide.IndexOf('所有路由在一个 `switch` 里') -ge 0) { $bad += '改造指南 §4.1 还写着「所有路由在一个 switch 里」' }
+
+    # ③ todo-data.js 的字段名
+    if ($agent.IndexOf("', d: ") -lt 0) { $bad += '代理生成 todo-data.js 的地方找不到「, d: 」字段 —— 判据锚点失效了' }
+    if ($guide.IndexOf('{t,on}') -ge 0) { $bad += '改造指南 §2.3 还写着 __TODO=[{t,on}]（实际字段是 {t, d}）' }
+    if ($guide.IndexOf('{t, d}') -lt 0) { $bad += '改造指南 §2.3 没写清 __TODO 的条目字段是 {t, d}' }
+
+    if ($bad.Count -gt 0) { throw ($bad -join '；') }
+    ('轮询节奏（' + $stateTxt + ' / ' + $dockTxt + ' / ' + $scrollTxt + ' / ' + $mediaTxt + '）在 项目地图 §3.1 与 改造指南 §3/§6 三处一致；改造指南 §4.1 写的是表驱动 $script:ROUTES；todo 字段 {t, d} 与生成代码一致')
+} -Hint '症状：文档里写的毫秒数 / 函数名 / 数据结构跟代码对不上（照着文档改会改错地方）—— 改了壁纸轮询节奏、路由分发方式或 todo 字段就顺手把 项目地图 §3.1 与 改造指南 一起更新'
+
+Test-Case CON-028 '契约' '实现手册（§1–§8 现状章节）的软事实与代码对得上（路由表 / state 字段 / 数据格式 / 函数名 / 轮转）' low {
+    # 项目地图 §7.2 的文档同步矩阵把 实现手册 §3.1 / §4.1 / §4.2 / §4.4 列为「改代码必须同步」的现状章节，
+    # 但它们和 改造指南 一样是手写软事实（§8-43 / §8-64 同族）：
+    #   §3.1 还写 dsh.js 400 行、todo.js「每 3 秒比对 mtime」，缺 api.js / audit.js / port.js / audio-host.js；
+    #   §3.3 与 §4.4 的 /state.js 字段还带 2026-11-11 已删的 reload、漏 drawerUp；§3.3 的 /scroll.js 还写 80ms；
+    #   §4.1 写根本不存在的 CreateDrawer()、行数写 2100（实际约 4200）；
+    #   §4.2 的 items.tsv（3 列）/ dock.txt（tab 分隔）/ todo.txt（<完成:0/1>）三种格式全与代码不符；
+    #   §4.4 路由表漏 /iconbuild.gif /icons.gif /audit.gif；§7 还写 dsh-agent.log「256KB 自动清空」。
+    # 判据只咬「能从代码里算出唯一正确答案」的几条，不咬措辞；§9 起是带日期的历史修复记录，不参与比对。
+    $root = Get-DshRoot
+    $impl = Read-Raw (Join-Path $root 'docs\实现手册.md')
+    $k = $impl.IndexOf('## 9.')
+    if ($k -lt 0) { throw '实现手册里找不到「## 9.」（判据锚点失效）' }
+    $cur = $impl.Substring(0, $k)
+    $agent = Read-Raw (Join-Path $root 'drawer\dsh-agent.ps1')
+    $ahk = Read-Raw (Join-Path $root 'drawer\DesktopPage.ahk')
+    $dsh = Read-Raw (Join-Path $root 'wallpaper\dsh.js')
+    $todoJs = Read-Raw (Join-Path $root 'wallpaper\todo.js')
+    $bad = @()
+
+    # ① §4.4 路由表：$script:ROUTES 每条都要写（/state 是 /state.js 别名除外），且不许写路由表里没有的
+    $i44 = $cur.IndexOf('### 4.4'); $j44 = $cur.IndexOf('## 5.', $i44)
+    if ($i44 -lt 0 -or $j44 -lt 0) { $bad += '实现手册里找不到 §4.4 路由表' }
+    else {
+        $sec44 = $cur.Substring($i44, $j44 - $i44)
+        $t = Contract-RouteTable
+        foreach ($r in $t.Routes) {
+            if ($r -eq '/state') { continue }
+            $probe = $r.TrimEnd('*')
+            if ($sec44 -notmatch [regex]::Escape($probe)) { $bad += ('实现手册 §4.4 路由表漏了 ' + $r) }
+        }
+        $known = @($t.Routes | ForEach-Object { $_.TrimEnd('*') })
+        foreach ($m in [regex]::Matches($sec44, '`(/(?:[a-z]+\.(?:gif|js)|icon/))`')) {
+            $r = $m.Groups[1].Value
+            if ($r -eq '/icon/') { continue }
+            if ($known -notcontains $r) { $bad += ('实现手册 §4.4 写了路由表里没有的 ' + $r) }
+        }
+    }
+
+    # ② §3.3 的 /state.js 字段表 = 代理 Write-Js 真正拼出来的字段（多一个少一个都算错）
+    $wjI = $agent.IndexOf('function Write-Js(')
+    if ($wjI -lt 0) { $bad += '代理源码里找不到 function Write-Js(（判据锚点失效）' }
+    else {
+        $wjJ = $agent.IndexOf("`n}", $wjI)
+        $wj = $agent.Substring($wjI, $wjJ - $wjI)
+        $actual = @([regex]::Matches($wj, '[,{](\w+):') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+        $sm = [regex]::Match($cur, 'window\.__DSH_STATE\s*=\s*\{([^}]*)\}')
+        if (-not $sm.Success) { $bad += '实现手册 §3.3 找不到 window.__DSH_STATE = {...} 字段列表' }
+        else {
+            $docFields = @($sm.Groups[1].Value -split ',' | ForEach-Object { ($_ -replace '[^A-Za-z0-9_]', '') } | Where-Object { $_ } | Sort-Object -Unique)
+            if (($actual -join ',') -ne ($docFields -join ',')) {
+                $bad += ('实现手册 §3.3 的 /state.js 字段（' + ($docFields -join ', ') + '）与代理 Write-Js 实际字段（' + ($actual -join ', ') + '）对不上')
+            }
+        }
+    }
+
+    # ③ §3.3 的 /scroll.js 节奏 = dsh.js 的 after(N, scrollPoll)
+    $sMs = 0
+    if ($dsh -match 'after\((\d+),\s*scrollPoll\)') { $sMs = [int]$matches[1] }
+    if ($sMs -le 0) { $bad += 'dsh.js 里认不出 after(N, scrollPoll)（判据锚点失效）' }
+    else {
+        $sTxt = ([string]$sMs) + 'ms'
+        $i33 = $cur.IndexOf('### 3.3'); $j33 = $cur.IndexOf('### 3.4', $i33)
+        if ($i33 -lt 0 -or $j33 -lt 0) { $bad += '实现手册里找不到 §3.3' }
+        else {
+            $sec33 = $cur.Substring($i33, $j33 - $i33)
+            if ($sec33.IndexOf($sTxt) -lt 0) { $bad += ('实现手册 §3.3 没写 /scroll.js 的节奏 ' + $sTxt + '（代码就是这个节奏）') }
+            if ($sMs -ne 80 -and $sec33.IndexOf('80ms') -ge 0) { $bad += '实现手册 §3.3 还写着 /scroll.js 80ms（代码是 ' + $sTxt + '）' }
+        }
+    }
+
+    # ④ §4.1 的函数名与行数级别
+    if ($ahk.IndexOf('EnsureWindow(') -lt 0) { $bad += 'DesktopPage.ahk 里找不到 EnsureWindow(（判据锚点失效）' }
+    if ($cur.IndexOf('CreateDrawer') -ge 0) { $bad += '实现手册 §4.1 还写着 CreateDrawer()（AHK 里是 EnsureWindow()）' }
+    if ($cur.IndexOf('EnsureWindow') -lt 0) { $bad += '实现手册 §4.1 没写 EnsureWindow()' }
+    $ahkLines = @(Get-Content -LiteralPath (Join-Path $root 'drawer\DesktopPage.ahk') -ErrorAction Stop).Count
+    $hm = [regex]::Match($cur, '### 4\.1 结构（DesktopPage\.ahk，约\s*(\d+)\s*行）')
+    if (-not $hm.Success) { $bad += '实现手册 §4.1 标题里找不到「DesktopPage.ahk，约 N 行」' }
+    elseif ([Math]::Abs([int]$hm.Groups[1].Value - $ahkLines) -gt ($ahkLines * 0.1)) {
+        $bad += ('实现手册 §4.1 写 DesktopPage.ahk 约 ' + $hm.Groups[1].Value + ' 行，实际 ' + $ahkLines + ' 行（偏差超过 10%）')
+    }
+
+    # ⑤ §3.1 文件表：脚本清单齐全 + dsh.js 行数级别 + todo.js 轮询间隔
+    $i31 = $cur.IndexOf('### 3.1'); $j31 = $cur.IndexOf('### 3.2', $i31)
+    if ($i31 -lt 0 -or $j31 -lt 0) { $bad += '实现手册里找不到 §3.1' }
+    else {
+        $sec31 = $cur.Substring($i31, $j31 - $i31)
+        foreach ($fn in @('api.js', 'audit.js', 'port.js', 'audio-host.js')) {
+            if (-not (Test-Path -LiteralPath (Join-Path $root ('wallpaper\' + $fn)))) { $bad += ('wallpaper\' + $fn + ' 不存在（判据锚点失效）'); continue }
+            if ($sec31.IndexOf('`' + $fn + '`') -lt 0) { $bad += ('实现手册 §3.1 文件表漏了 ' + $fn) }
+        }
+        $dshLines = @(Get-Content -LiteralPath (Join-Path $root 'wallpaper\dsh.js') -ErrorAction Stop).Count
+        $dm = [regex]::Match($sec31, '(?m)^\|\s*`dsh\.js`\s*\|\s*(\d+)\+?\s*\|')
+        if (-not $dm.Success) { $bad += '实现手册 §3.1 找不到 dsh.js 行数那一格' }
+        elseif ([Math]::Abs([int]$dm.Groups[1].Value - $dshLines) -gt ($dshLines * 0.1)) {
+            $bad += ('实现手册 §3.1 写 dsh.js ' + $dm.Groups[1].Value + ' 行，实际 ' + $dshLines + ' 行（偏差超过 10%）')
+        }
+        $tm = [regex]::Match($todoJs, 'setInterval\(reloadFile,\s*(\d+)\)')
+        if (-not $tm.Success) { $bad += 'todo.js 里认不出 setInterval(reloadFile, N)（判据锚点失效）' }
+        else {
+            $tSec = [int]([double]$tm.Groups[1].Value / 1000)
+            $tTxt = '每 ' + $tSec + ' 秒'
+            $row = @($sec31 -split "`r?`n" | Where-Object { $_ -match '^\|\s*`todo\.js`' })
+            if ($row.Count -eq 0) { $bad += '实现手册 §3.1 找不到 todo.js 那一行' }
+            else {
+                if ($row[0].IndexOf($tTxt) -lt 0) { $bad += ('实现手册 §3.1 的 todo.js 行没写「' + $tTxt + '」（代码 setInterval(reloadFile, ' + $tm.Groups[1].Value + ')）') }
+                if ($tSec -ne 3 -and $row[0].IndexOf('每 3 秒') -ge 0) { $bad += ('实现手册 §3.1 的 todo.js 行还写着「每 3 秒」（代码是每 ' + $tSec + ' 秒）') }
+            }
+        }
+    }
+
+    # ⑥ §4.2 数据文件格式 = 代码里的真实分隔符 / 列数 / 字段
+    $i42 = $cur.IndexOf('### 4.2'); $j42 = $cur.IndexOf('### 4.3', $i42)
+    if ($i42 -lt 0 -or $j42 -lt 0) { $bad += '实现手册里找不到 §4.2' }
+    else {
+        $sec42 = $cur.Substring($i42, $j42 - $i42)
+        $rItems = @($sec42 -split "`r?`n" | Where-Object { $_ -match '^items\.tsv\s' })
+        if ($rItems.Count -eq 0) { $bad += '实现手册 §4.2 找不到 items.tsv 行' }
+        else {
+            $nTab = ([regex]::Matches($rItems[0], '\\t')).Count
+            if ($nTab -ne 3) { $bad += ('实现手册 §4.2 的 items.tsv 写了 ' + ($nTab + 1) + ' 列，代码是 4 列（名称/路径/图标/类型）') }
+            if ($rItems[0].IndexOf('folder') -lt 0) { $bad += '实现手册 §4.2 的 items.tsv 行没写类型取值 folder|file' }
+        }
+        $rDock = @($sec42 -split "`r?`n" | Where-Object { $_ -match '^dock\.txt\s' })
+        if ($rDock.Count -eq 0) { $bad += '实现手册 §4.2 找不到 dock.txt 行' }
+        else {
+            if ($rDock[0].IndexOf('|<名称>|') -lt 0) { $bad += '实现手册 §4.2 的 dock.txt 行没写竖线分隔的 <目标路径>|<名称>|<图标>（代码 Save-Dock 用 | 拼）' }
+        }
+        $rTodo = @($sec42 -split "`r?`n" | Where-Object { $_ -match '^todo\.txt\s' })
+        if ($rTodo.Count -eq 0) { $bad += '实现手册 §4.2 找不到 todo.txt 行' }
+        else {
+            if ($rTodo[0].IndexOf('<完成:0/1>') -ge 0) { $bad += '实现手册 §4.2 的 todo.txt 行还写着 <完成:0/1>\t<文本>（代码是 x 开头=已完成）' }
+            if ($rTodo[0].IndexOf('x 开头') -lt 0) { $bad += '实现手册 §4.2 的 todo.txt 行没写「x 开头=已完成」' }
+        }
+    }
+    if ($agent.IndexOf("`$prefix = 'x '") -lt 0) { $bad += '代理 Save-TodoItems 里找不到 x 前缀（判据锚点失效）' }
+    if ($agent.IndexOf("`$it.p + '|'") -lt 0) { $bad += '代理 Save-Dock 里找不到竖线拼接（判据锚点失效）' }
+
+    # ⑦ §7 的日志轮转口径
+    $logLine = @($cur -split "`r?`n" | Where-Object { $_.IndexOf('日志位置：') -ge 0 -and $_.IndexOf('dsh-agent.log') -ge 0 })
+    if ($logLine.Count -eq 0) { $bad += '实现手册 §7 找不到日志位置那一行' }
+    else {
+        if ($logLine[0].IndexOf('自动清空') -ge 0) { $bad += '实现手册 §7 还写着 dsh-agent.log「256KB 自动清空」（实际轮转成 .1，RES-027）' }
+        if ($logLine[0].IndexOf('.1') -lt 0) { $bad += '实现手册 §7 没写 dsh-agent.log 轮转成 .1' }
+    }
+    if ($agent.IndexOf("(`$agentLog + '.1')") -lt 0) { $bad += '代理 Agent-Log 里找不到轮转成 .1（判据锚点失效）' }
+
+    if ($bad.Count -gt 0) { throw ($bad -join '；') }
+    ('实现手册 §1–§8 与代码一致：§4.4 路由表全覆盖、§3.3 state 字段与 Write-Js 一致（' + ($actual -join ', ') + '）、§3.3 /scroll.js ' + $sTxt + '、§4.1 EnsureWindow + 行数、§3.1 文件表 + todo.js ' + $tTxt + '、§4.2 三种数据格式、§7 日志轮转 .1')
+} -Hint '症状：照着实现手册 §3.1/§4.1/§4.2/§4.4 改代码会改错地方（字段名 / 文件格式 / 函数名都是几周前的）—— 改壁纸脚本、抽屉结构、数据格式或路由时按项目地图 §7.2 矩阵顺手更新实现手册，别只改 项目地图'
+
+Test-Case CON-029 '契约' '使用手册 / 部署指南的软事实与代码对得上（路由全表 / 文件清单 / 端口源 / 顶栏按钮 / 钩子）' low {
+    # 两份面向使用者的文档同样是手写软事实（§8-43 / §8-64 / §8-65 同族）：
+    #   部署指南 §6 路由一览漏了 /log.js /reload.gif /dbg.gif /iconbuild.gif /icons.gif /audit.gif；
+    #   §2 包内结构漏了 api.js / audit.js / port.js / agent-config.ps1 / wheel-bridge.ps1；
+    #   §7 还教人改 dsh-agent.ps1 的 param([int]$Port)（端口唯一源早已是 agent-config.ps1）；
+    #   §7 还写「抽屉每 5 秒自动重装钩子」（2026-11 起 AHK 不再周期重装钩子）；
+    #   使用手册 §十一 的顶栏按钮名与 BAR_BTNS 的 bls 不一致（原始桌面 / 重新扫描）；
+    #   审计示例写 launch dir / media toggle（实际事件名 launch.new / media.toggle）。
+    # 判据只咬能从代码算出唯一答案的几条，不咬措辞。
+    $root = Get-DshRoot
+    $manual = Read-Raw (Join-Path $root 'docs\使用手册.md')
+    $deploy = Read-Raw (Join-Path $root '给DSH的部署指南.md')
+    $ahk = Read-Raw (Join-Path $root 'drawer\DesktopPage.ahk')
+    $agent = Read-Raw (Join-Path $root 'drawer\dsh-agent.ps1')
+    $media = Read-Raw (Join-Path $root 'wallpaper\media.js')
+    $bad = @()
+
+    # ① 部署指南 §6 路由一览 = $script:ROUTES（双向：不漏 / 不画幻影）
+    $known = @()
+    $i6 = $deploy.IndexOf('## 6. 代理接口一览')
+    $j6 = $deploy.IndexOf('## 7.', $i6)
+    if ($i6 -lt 0 -or $j6 -lt 0) { $bad += '部署指南里找不到 §6 代理接口一览' }
+    else {
+        $sec6 = $deploy.Substring($i6, $j6 - $i6)
+        $t = Contract-RouteTable
+        $known = @($t.Routes | ForEach-Object { $_.TrimEnd('*') })
+        foreach ($r in $known) {
+            $hit = if ($r -eq '/state') { [regex]::IsMatch($sec6, '/state(?![.\w])') } else { ($sec6.IndexOf($r) -ge 0) }
+            if (-not $hit) { $bad += ('部署指南 §6 路由一览漏了 ' + $r) }
+        }
+        foreach ($m in [regex]::Matches($sec6, '/(?:[a-z]+\.(?:gif|js))')) {
+            $r = $m.Value
+            if ($known -notcontains $r) { $bad += ('部署指南 §6 写了路由表里没有的 ' + $r) }
+        }
+    }
+
+    # ② 部署指南 §2 包内结构必须点名所有功能脚本（新增脚本忘了写进包结构会红）
+    $wpJs = @(); $drPs = @()
+    $i2 = $deploy.IndexOf('## 2. 包内结构')
+    $j2 = $deploy.IndexOf('## 3.', $i2)
+    if ($i2 -lt 0 -or $j2 -lt 0) { $bad += '部署指南里找不到 §2 包内结构' }
+    else {
+        $sec2 = $deploy.Substring($i2, $j2 - $i2)
+        $wpJs = @(Get-ChildItem -LiteralPath (Join-Path $root 'wallpaper') -Filter '*.js' -File | Where-Object { $_.Name -notmatch '-data\.js$' } | ForEach-Object { $_.Name })
+        $drPs = @(Get-ChildItem -LiteralPath (Join-Path $root 'drawer') -Filter '*.ps1' -File | ForEach-Object { $_.Name })
+        foreach ($f in @($wpJs + $drPs)) {
+            if ($sec2.IndexOf($f) -lt 0) { $bad += ('部署指南 §2 包内结构漏了 ' + $f) }
+        }
+    }
+
+    # ③ 端口唯一源：部署指南不许再教 param([int]$Port)，必须指向 agent-config.ps1 的 $AgentPort
+    if ($agent.IndexOf("Join-Path `$PSScriptRoot 'agent-config.ps1'") -lt 0) { $bad += '代理源码里找不到 dot-source agent-config.ps1（判据锚点失效）' }
+    if ($deploy.IndexOf('param([int]$Port)') -ge 0) { $bad += '部署指南还教人改 dsh-agent.ps1 的 param([int]$Port)（端口唯一源是 drawer\agent-config.ps1 的 $AgentPort）' }
+    if ($deploy.IndexOf('agent-config.ps1') -lt 0 -or $deploy.IndexOf('$AgentPort') -lt 0) { $bad += '部署指南没写端口唯一源 agent-config.ps1 / $AgentPort' }
+
+    # ④ 钩子不再周期重装（AHK 里没有 SetTimer(RearmHooks)），部署指南不许再写「每 5 秒自动重装钩子」
+    if ($ahk -match 'SetTimer\(\s*RearmHooks') { $bad += 'DesktopPage.ahk 里出现了 SetTimer(RearmHooks ...)（判据锚点失效，文档需重新核对）' }
+    if ($deploy.IndexOf('每 5 秒自动重装钩子') -ge 0) { $bad += '部署指南还写「抽屉每 5 秒自动重装钩子」（2026-11 起不再周期重装；用 summon.cmd / 底缘热区 / 滚轮桥）' }
+
+    # ⑤ 使用手册 §十一 顶栏按钮名 = AHK BAR_BTNS 的 bls
+    $bls = @()
+    $bm = [regex]::Match($ahk, 'bls\s*:=\s*\[([^\]]*)\]')
+    if ($bm.Success) {
+        foreach ($x in [regex]::Matches($bm.Groups[1].Value, '"([^"]+)"')) { $bls += $x.Groups[1].Value }
+    }
+    if ($bls.Count -lt 4) { $bad += 'DesktopPage.ahk 里认不出顶栏按钮表 bls := [...]（判据锚点失效）' }
+    else {
+        $i11 = $manual.IndexOf('## 十一、')
+        $j11 = $manual.IndexOf('## 十二、', $i11)
+        if ($i11 -lt 0 -or $j11 -lt 0) { $bad += '使用手册里找不到 §十一 顶部快捷栏' }
+        else {
+            $sec11 = $manual.Substring($i11, $j11 - $i11)
+            foreach ($lb in $bls) {
+                if ($sec11.IndexOf($lb) -lt 0) { $bad += ('使用手册 §十一 的顶栏按钮表漏了「' + $lb + '」（AHK bls 里是这个标签）') }
+            }
+            if ($sec11.IndexOf('显示桌面图标 / 隐藏桌面图标') -ge 0) { $bad += '使用手册 §十一 还写着旧按钮名「显示桌面图标 / 隐藏桌面图标」（实际标签是「原始桌面」）' }
+        }
+    }
+
+    # ⑥ 审计事件名：AHK 写 launch.new，media.js 写 media.<op>
+    if ($ahk.IndexOf('AuditLog("launch.new"') -lt 0) { $bad += 'DesktopPage.ahk 里找不到 AuditLog("launch.new"（判据锚点失效）' }
+    if ($media.IndexOf("audit('media.' + op") -lt 0) { $bad += "media.js 里找不到 audit('media.' + op（判据锚点失效）" }
+    if ($manual.IndexOf('launch dir ... via=') -ge 0) { $bad += '使用手册还把审计事件写成 launch dir（audit.log 里是 launch.new）' }
+    if ($manual.IndexOf('launch.new') -lt 0) { $bad += '使用手册没写审计事件 launch.new' }
+    if ($manual.IndexOf('[WEB ] media toggle') -ge 0) { $bad += '使用手册的审计示例还写 media toggle（实际是 media.toggle）' }
+    if ($manual.IndexOf('[WEB ] media.toggle') -lt 0) { $bad += '使用手册的审计示例没写 media.toggle' }
+
+    # ⑦ 余额缓存 = 5 分钟（代理 300000ms）↔ 使用手册「约 5 分钟刷新一次」
+    if ($agent -notmatch "Cache-Get 'bal' 300000") { $bad += "代理源码里找不到 Cache-Get 'bal' 300000（判据锚点失效）" }
+    if ($manual.IndexOf('约 5 分钟刷新一次') -lt 0) { $bad += '使用手册没写余额约 5 分钟刷新一次（代理缓存 300 秒）' }
+
+    # ⑧ 部署指南不再写错方向 / hidden.dat 语义
+    if ($deploy.IndexOf('从屏幕底部滑出') -ge 0 -or $deploy.IndexOf('底部滑出图标抽屉') -ge 0) { $bad += '部署指南还写抽屉「从屏幕底部滑出」（实际整屏淡入，顶部快捷栏）' }
+    if ($deploy.IndexOf('鼠标移到屏幕右下角') -ge 0) { $bad += '部署指南还写「鼠标移到屏幕右下角」触发抽屉（实际是任务栏上方 40px 的整条底缘带）' }
+    if ($deploy.IndexOf('被收进抽屉的桌面图标路径列表') -ge 0) { $bad += '部署指南把 hidden.dat 写反了（它是隐藏黑名单，不是被收进抽屉的列表）' }
+
+    if ($bad.Count -gt 0) { throw ($bad -join '；') }
+    ('部署指南 §6 路由一览覆盖 ' + $known.Count + ' 条路由、§2 包内结构覆盖壁纸 ' + $wpJs.Count + ' 个 JS + 抽屉 ' + $drPs.Count + ' 个 PS1；端口源指向 agent-config.ps1；不再教 5 秒重装钩子；使用手册顶栏按钮名（' + ($bls -join ' / ') + '）与 BAR_BTNS 一致；审计事件 launch.new / media.toggle、余额 5 分钟缓存与代码一致')
+} -Hint '症状：照着部署指南 / 使用手册操作时找不到文件、改错端口位置、以为钩子会自己恢复、或按审计事件名 grep 不到 —— 改了脚本清单 / 路由 / 端口 / 顶栏按钮 / 审计事件就顺手更新这两份文档'
+
+Test-Case CON-030 '契约' '快捷启动栏加项按 items.tsv 第 2 列（路径）查图标，不拿路径比第一列（名称）' low {
+    # 2026-12-28 查出的真缺陷：dock-add-host.ps1（点「＋」的常驻宿主）与备用单次版 dock-add.ps1
+    # 都用 `$_.StartsWith($f + "`t")` 去 items.tsv 里找图标 —— 那是拿「路径 + TAB」比**第一列**，
+    # 而 items.tsv 四列是 名称<TAB>路径<TAB>图标PNG<TAB>类型（Build-IconCache.ps1 写）。永远匹配不上：
+    #   ① 每加一项都白跑一次 Build-IconCache.ps1 -AddPath（Add-Type 编译要几秒，卡住宿主循环）；
+    #   ② 新加的项 icon 恒为空 → dock.txt 第三列空 → 壁纸快捷启动格只画一个「·」没有图标。
+    # 判据：静态（两脚本都不许再用 StartsWith 比行首、必须按第 2 列比对）+ 函数级活体（把
+    # Find-ItemIcon 取出来在临时 items.tsv 上真跑：命中 / 大小写 / 文件夹 / 查不到 / 有行但图标空）。
+    $root = Get-DshRoot
+    $bad = @()
+    foreach ($rel in @('drawer\dock-add-host.ps1', 'drawer\dock-add.ps1')) {
+        $src = Read-Raw (Join-Path $root $rel)
+        if ($src.IndexOf('StartsWith($f + "`t")') -ge 0) { $bad += ($rel + ' 还在拿「行首 == 路径 + TAB」查 items.tsv（第一列是名称，永远匹配不上）') }
+        if ($src -notmatch 'function Find-ItemIcon\(\[string\]\$path\)') { $bad += ($rel + ' 没有 Find-ItemIcon（按路径列查图标）'); continue }
+        $fn = [regex]::Match($src, '(?s)function Find-ItemIcon.*?\r?\n\}')
+        if (-not $fn.Success) { $bad += ($rel + ' 里取不出 Find-ItemIcon 函数体'); continue }
+        if ($fn.Value -notmatch '\$cols\[1\]\s*-eq\s*\$path') { $bad += ($rel + ' 的 Find-ItemIcon 没按第 2 列（路径）比对') }
+        if ($fn.Value -notmatch 'GetFileName\(\$cols\[2\]\)') { $bad += ($rel + ' 的 Find-ItemIcon 没从第 3 列取图标文件名') }
+        # 活体：临时 items.tsv（与 Build-IconCache 的真实列序一致）
+        $tmp = Join-Path $env:TEMP ('dsh_dockicon_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        [void](New-Item -ItemType Directory -Path $tmp -Force)
+        try {
+            $tsv = Join-Path $tmp 'items.tsv'
+            $rows = @(
+                "Notepad`tC:\Apps\notepad.exe`tC:\icons\abc123.png`tfile",
+                "Folder`tC:\Apps\Folder`tC:\icons\def456.png`tfolder",
+                "NoIcon`tC:\Apps\noicon.exe`t`tfile"
+            )
+            [System.IO.File]::WriteAllLines($tsv, [string[]]$rows, (New-Object System.Text.UTF8Encoding($false)))
+            . ([scriptblock]::Create($fn.Value))
+            $i1 = Find-ItemIcon 'C:\Apps\notepad.exe'
+            if ($i1 -ne 'abc123.png') { $bad += ($rel + ' 活体：按路径查不到图标（得到「' + $i1 + '」）') }
+            $i2 = Find-ItemIcon 'c:\apps\NOTEPAD.EXE'
+            if ($i2 -ne 'abc123.png') { $bad += ($rel + ' 活体：大小写不同就查不到（得到「' + $i2 + '」）') }
+            $i3 = Find-ItemIcon 'C:\Apps\Folder'
+            if ($i3 -ne 'def456.png') { $bad += ($rel + ' 活体：文件夹查不到图标（得到「' + $i3 + '」）') }
+            $i4 = Find-ItemIcon 'C:\Apps\missing.exe'
+            if ($null -ne $i4) { $bad += ($rel + ' 活体：清单里没有的路径应返回 $null（得到「' + $i4 + '」）') }
+            $i5 = Find-ItemIcon 'C:\Apps\noicon.exe'
+            if ($null -eq $i5 -or $i5 -ne '') { $bad += ($rel + ' 活体：有行但图标列为空应返回空串（得到「' + $i5 + '」）') }
+        } catch { $bad += ($rel + ' Find-ItemIcon 活体跑挂了：' + $_.Exception.Message) }
+        finally { try { [System.IO.Directory]::Delete($tmp, $true) } catch { } }
+    }
+    if ($bad.Count -gt 0) { throw ($bad -join '；') }
+    '两处（dock-add-host.ps1 / dock-add.ps1）都按 items.tsv 第 2 列（路径）查图标，活体五形态通过（命中 / 大小写 / 文件夹 / 查不到 / 图标为空）'
+} -Hint '症状：点快捷启动栏「＋」加进来的项在壁纸里只显示一个「·」没有图标，且每次加项都卡几秒 —— 改 items.tsv 列序或加项脚本时同步'

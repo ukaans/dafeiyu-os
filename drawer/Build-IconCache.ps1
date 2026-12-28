@@ -350,10 +350,17 @@ try {
     [Console]::Error.WriteLine('icons swap failed: ' + $_.Exception.Message)
     exit 3
 }
+# 2026-12-22：items.tsv 改成 tmp + 原子覆盖（原来 WriteAllLines 直写 = 先截成 0 字节再补齐）。
+# 它是抽屉的图标清单：AHK 的 LoadItems()（启动 / 重扫后）、dock-add-host 的查图标、测试的
+# DAT-002 都在读它；撞上截断窗口就是「抽屉只剩系统项」或「加项拿不到图标名」，两处都不报错。
+# 与 RES-005 那一族同一个病根（hw-data / wx-data / todo / dock 都已收）。
 try {
-    [System.IO.File]::WriteAllLines($tsv, $lines, (New-Object System.Text.UTF8Encoding($false)))
+    $tsvTmp = $tsv + '.tmp'
+    [System.IO.File]::WriteAllLines($tsvTmp, $lines, (New-Object System.Text.UTF8Encoding($false)))
+    Move-Item -LiteralPath $tsvTmp -Destination $tsv -Force -ErrorAction Stop
 } catch {
     # 图标已就位；items.tsv 写失败只影响列表内容，仍报失败让调用方重试。
+    try { [System.IO.File]::Delete($tsv + '.tmp') } catch { }
     [Console]::Error.WriteLine('items.tsv write failed: ' + $_.Exception.Message)
     exit 4
 }
