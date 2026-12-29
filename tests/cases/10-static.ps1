@@ -1011,3 +1011,80 @@ Test-Case STA-026 '静态' '位置重解析失败后的重试间隔是 LOC_RETRY
     if ($windowAt -le 0) { throw ('偏移 ' + $off + 's 把窗口推到了 0 秒以前 —— 判据恒成立，等于每轮都重解析') }
     '失败后重试窗口约 ' + $windowAt + ' 秒打开（LOC_RETRY=' + $retry + 's / 偏移 ' + $off + 's）'
 } -Hint '2026-12-29：位置重解析失败一次要等约 25 分钟（LOC_TTL+LOC_RETRY=1500s）才重试，而不是 LOC_RETRY=300s'
+
+Test-Case STA-027 '静态' '启动解析失败退回缓存：重试按 LOC_RETRY、不再补打一行成功日志' low {
+    # 2026-12-30：12-29 只修了主循环失败分支（STA-026）。启动路径还有同族两处：
+    #   ① 启动 Resolve-Loc 失败、退回 wx-loc.json 缓存时 $locAt 仍是 UtcNow → 要等满 LOC_TTL=900 秒才重试，
+    #      而不是 LOC_RETRY=300 秒；
+    #   ② 退回缓存后 $loc 非空，接着掉进「解析成功」的 else，多打一行 `loc: <城市> (lat,lon) via <源>`，
+    #      与上一行 `using cache` 自相矛盾（日志会让人以为这次真解析成功了）。
+    # 判据：静态（启动段里缓存分支必须重算 $locAt 为负偏移；成功 else 必须被「本次解析成功」闸住）
+    #      + 活体（把启动段整段取出来、用桩函数跑三形态：解析失败退回缓存 / 解析成功 / 全失败退回默认）。
+    $t = Read-Raw (Join-Path (Get-DshRoot) 'drawer\wxmon.ps1')
+    if ($t -notmatch '\$LOC_TTL\s*=\s*(\d+)') { throw '找不到 LOC_TTL 常量' }
+    $ttl = [int]$Matches[1]
+    if ($t -notmatch '\$LOC_RETRY\s*=\s*(\d+)') { throw '找不到 LOC_RETRY 常量' }
+    $retry = [int]$Matches[1]
+
+    # 启动段：$locPrev = Load-Loc … 到成功日志那一行所在 if 的收尾 }
+    $mb = [regex]::Match($t, '(?s)\$locPrev = Load-Loc.*?Write-WxLog \(''loc: '' \+ \$loc\.city \+ '' \('' \+ \$loc\.lat \+ '','' \+ \$loc\.lon \+ ''\) via '' \+ \$loc\.src\)\r?\n\}')
+    if (-not $mb.Success) { throw '找不到 wxmon.ps1 启动位置解析段（$locPrev = Load-Loc … via …）' }
+    $block = $mb.Value
+
+    # 静态①：缓存分支里 $locAt 必须是负偏移表达式（锚点：using cache 日志）
+    $m2 = [regex]::Match($block, '(?m)^\s*\$locAt\s*=\s*\[DateTime\]::UtcNow\.AddSeconds\((.+)\)\s*\r?\n\s*(?:Save-Loc \$loc\s*\r?\n\s*)?Write-WxLog\s*\(\s*''loc: resolve failed at startup, using cache')
+    if (-not $m2.Success) { throw '启动失败退回缓存分支里没找到重算 $locAt 的负偏移（锚点：using cache 日志）' }
+    $expr = $m2.Groups[1].Value.Trim()
+    $sb = [scriptblock]::Create('$LOC_TTL = ' + $ttl + '; $LOC_RETRY = ' + $retry + '; return (' + $expr + ')')
+    $off = [double](& $sb)
+    $windowAt = $ttl + $off
+    if ($off -ge 0) { throw ('启动失败退回缓存后的 $locAt 没有往回推（偏移 ' + $off + 's）—— 重试要等满 TTL') }
+    if ($windowAt -gt $retry) { throw ('启动失败退回缓存后重试窗口在 ' + $windowAt + ' 秒才打开（应不超过 LOC_RETRY=' + $retry + ' 秒）') }
+    if ($windowAt -le 0) { throw ('偏移 ' + $off + 's 把窗口推到了 0 秒以前 —— 判据恒成立') }
+
+    # 静态②：成功分支要由「本次解析成功」闸住
+    if ($block -notmatch '\$locFresh\s*=\s*\[bool\]\$loc') { throw '缺 $locFresh 赋值（应在 Resolve-Loc 之后立刻记下本次是否解析成功）' }
+    if ($block -notmatch '(?m)^\s*\}\s*elseif\s*\(\s*\$locFresh\s*\)\s*\{') { throw '成功分支（Save-Loc + loc: … via …）没有被「本次解析成功」闸住（elseif ($locFresh)）—— 退回缓存时会多打一行成功日志' }
+
+    # 活体：三种形态（桩函数，不碰网络、不碰真实 wx-loc.json）
+    $probe = [scriptblock]::Create(@'
+param([string]$codeBlock, [string]$cacheCity, [string]$resolveCity, [int]$ttl, [int]$retry)
+$script:logs = @(); $script:saved = @()
+function Write-WxLog([string]$m) { $script:logs += $m }
+function Save-Loc($l) { $script:saved += [string]$l.city }
+function Load-Loc { if ($cacheCity) { return @{ city = $cacheCity; lat = 30.1; lon = 120.2; src = 'windows+bigdatacloud' } } else { return $null } }
+function Resolve-Loc { if ($resolveCity) { return @{ city = $resolveCity; lat = 23.1; lon = 113.3; src = 'windows+nominatim' } } else { return $null } }
+function Merge-StableCity($prev, $cur) { return $cur }
+$LOC_TTL = $ttl; $LOC_RETRY = $retry
+$DEFAULT_LOC = @{ city = '北京'; lat = 39.911; lon = 116.395; src = 'default' }
+Invoke-Expression $codeBlock
+return [pscustomobject]@{ Loc = $loc.city; LocAt = $locAt; Logs = @($script:logs); Saved = @($script:saved) }
+'@)
+
+    $rA = & $probe $block '深圳' '' $ttl $retry
+    if (@($rA.Logs).Count -ne 1) { throw ('形态一（解析失败退回缓存）日志不是 1 行（实际 ' + @($rA.Logs).Count + ' 行：' + (@($rA.Logs) -join ' | ') + '）') }
+    if ($rA.Logs[0] -notmatch 'using cache') { throw ('形态一日志不是 using cache：' + $rA.Logs[0]) }
+    if ($rA.Loc -ne '深圳') { throw ('形态一没保留缓存城市：' + $rA.Loc) }
+    if (@($rA.Saved).Count -ne 1) { throw ('形态一应当刷新一次缓存 ts（Save-Loc 调了 ' + @($rA.Saved).Count + ' 次）') }
+    $ageA = ([DateTime]::UtcNow - $rA.LocAt).TotalSeconds
+    if ($ageA -gt $ttl) { throw ('形态一 $locAt 落到判据之外（age ' + [math]::Round($ageA, 1) + 's > TTL ' + $ttl + 's）—— 下一轮就会立刻重解析') }
+    $winA = $ttl - $ageA
+    if ($winA -gt $retry + 2 -or $winA -le 0) { throw ('形态一重试窗口约 ' + [math]::Round($winA, 1) + ' 秒才打开（应约 LOC_RETRY=' + $retry + ' 秒）') }
+
+    $rB = & $probe $block '北京' '广州' $ttl $retry
+    if (@($rB.Logs).Count -ne 1) { throw ('形态二（解析成功）日志不是 1 行（实际 ' + @($rB.Logs).Count + ' 行：' + (@($rB.Logs) -join ' | ') + '）') }
+    if ($rB.Logs[0] -notmatch '^loc: 广州 \(.*\) via windows\+nominatim$') { throw ('形态二没打成功日志（带真实城市与来源）：' + $rB.Logs[0]) }
+    if ($rB.Loc -ne '广州') { throw ('形态二没采用新解析的城市：' + $rB.Loc) }
+    if (@($rB.Saved).Count -ne 1) { throw ('形态二应当 Save-Loc 一次（实际 ' + @($rB.Saved).Count + ' 次）') }
+    $ageB = ([DateTime]::UtcNow - $rB.LocAt).TotalSeconds
+    if ($ageB -lt 0 -or $ageB -gt 5) { throw ('形态二 $locAt 不是本次启动时刻（age ' + [math]::Round($ageB, 1) + 's）—— 正常轮到 TTL 后再解析') }
+
+    $rC = & $probe $block '' '' $ttl $retry
+    if (@($rC.Logs).Count -ne 1) { throw ('形态三（全失败退回默认）日志不是 1 行（实际 ' + @($rC.Logs).Count + ' 行：' + (@($rC.Logs) -join ' | ') + '）') }
+    if ($rC.Logs[0] -notmatch 'using default') { throw ('形态三日志不是 using default：' + $rC.Logs[0]) }
+    if ($rC.Loc -ne '北京') { throw ('形态三没退回默认城市：' + $rC.Loc) }
+    if ($rC.LocAt -ne [DateTime]::MinValue) { throw '形态三 $locAt 应当保持 MinValue（下一轮立刻重试）' }
+    if (@($rC.Saved).Count -ne 0) { throw ('形态三不该 Save-Loc 默认值（实际 ' + @($rC.Saved).Count + ' 次）') }
+
+    '静态两条 + 活体三形态：失败退回缓存时 300 秒后重试且不打成功日志、解析成功照旧记 via、全失败退回默认并立刻重试'
+} -Hint '2026-12-30：启动时位置解析失败退回缓存后，日志里 using cache 紧跟一行 loc: … via …（像成功了），重试也要等满 900 秒'

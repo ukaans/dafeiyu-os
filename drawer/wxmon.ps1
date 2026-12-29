@@ -360,16 +360,27 @@ function Get-WeatherUrl($l) {
 $locPrev = Load-Loc
 $loc = Resolve-Loc
 $locAt = [DateTime]::UtcNow
+$locFresh = [bool]$loc     # 本次启动是否真的解析成功（退回缓存 / 默认都算失败）
 if ($loc) { $loc = Merge-StableCity $locPrev $loc }
 if (-not $loc) {
     $loc = $locPrev
-    if ($loc) { Write-WxLog ('loc: resolve failed at startup, using cache ' + $loc.city) }
+    if ($loc) {
+        # 2026-12-30：启动解析失败、退回缓存这一支 —— 12-29 修 §8-68 只改了主循环那支，这里还留着两个洞：
+        #   ① 重试窗口：$locAt 原来是 UtcNow，要等满 LOC_TTL=900 秒才重试，不是 LOC_RETRY=300 秒
+        #      （与主循环失败分支同一判据：往回推 LOC_TTL-LOC_RETRY）；
+        #   ② 日志：原来接着掉进下面「解析成功」的 else，多打一行 `loc: <城市> (lat,lon) via <源>`，
+        #      和上一行 using cache 自相矛盾 —— 看日志的人会以为这次真解析成功了。
+        # Save-Loc 只刷新缓存 ts（断网期间重启仍留着上次城市，不退回默认北京），不算解析成功。
+        $locAt = [DateTime]::UtcNow.AddSeconds(-($LOC_TTL - $LOC_RETRY))
+        Save-Loc $loc
+        Write-WxLog ('loc: resolve failed at startup, using cache ' + $loc.city)
+    }
 }
 if (-not $loc) {
     $loc = $DEFAULT_LOC
     $locAt = [DateTime]::MinValue      # 立刻在下一轮重试
     Write-WxLog 'loc: resolve failed at startup, using default; will retry'
-} else {
+} elseif ($locFresh) {
     Save-Loc $loc
     Write-WxLog ('loc: ' + $loc.city + ' (' + $loc.lat + ',' + $loc.lon + ') via ' + $loc.src)
 }

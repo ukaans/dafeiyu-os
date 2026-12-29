@@ -74,7 +74,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1 -Intrusive
 
 ## 4. 用例清单
 
-### 10-static · 静态完整性（26 条）
+### 10-static · 静态完整性（27 条）
 | 编号 | 查什么 |
 |---|---|
 | STA-001 | 25 个核心文件在位 |
@@ -103,6 +103,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1 -Intrusive
 | STA-024 | **城市名不跟着语言抖（同一地点沿用旧名，真搬城市照旧跟随）**：`Resolve-Loc` 每 15 分钟重解析，系统定位 + 两家反查同时失手的那一轮会退回 `ipinfo.io`（只给英文名），下一轮中文源回来又改回中文 —— 面板上的地名在「北京 / Beijing」之间来回跳（`wxmon.log` 12-01 22:31 / 22:47 各一次），同一地点两套坐标（差 6 km）还会让温度数值跟着抖。判据：①`Merge-StableCity` 必须接在**两处**（启动 + 每 15 分钟重解析，只接一处等于没接）；②启动路径必须先 `Load-Loc` 当名称记忆（`$locPrev` 在 `Resolve-Loc` 之前）；③`Test-SamePlace` 必须同时比较经纬度、阈值落在 0.05~2 度之间（太大 → 换城市也被按住，太小 → 等于没有稳定器）；④函数级活体四形态：同一地点换英文名 → 名字沿用旧的、坐标与 `src` 取新的、恰好一行 `keep` 日志；真换城市（北京→上海）→ 必须采纳新值且不记 `keep`；名字相同 → 采纳新坐标、不记日志；首次解析 / 解析失败 → 原样返回（2026-12-02） |
 | STA-025 | **Nominatim 连续失败要熔断**：`Get-CityFromNominatim` 每轮 6 秒 `-TimeoutSec`，而它在本机从 12-01 起**每一轮都失败**（`wxmon.log` 每 15 分钟一行 `reverse-geo(nominatim) failed: 操作超时`，一天约 96 行）—— 亏的是每轮白等 6 秒，还有把 `weather: fetch failed`（真正的信号）埋在成百行同款噪音里；城市不受影响，第二家 BigDataCloud 一直能接住。判据：①失败计数 + 跳过截止时间两个状态；②跳过判断必须在 `Invoke-RestMethod` **之前**（写在后面等于照旧白等）；③阈值 2~10 次、冷却 10~240 分钟；④拿到响应必须复位（网络恢复不用重启进程）；⑤函数级活体五形态：失败两次不熔断 / 第三次熔断并留痕 `N in a row … skip 60 min` / 熔断期内**零请求零日志** / 冷却到点只放一次探测 / 恢复后计数归零且日志退回普通一行（2026-12-03） |
 | STA-026 | **位置重解析失败后 5 分钟就重试，不是 25 分钟**：`wxmon.ps1` 失败分支原来写 `$locAt = [DateTime]::UtcNow.AddSeconds($LOC_TTL - $LOC_RETRY)`（正向 +600），把「下次再试」的时间点**往后推**，而主循环判据是 `(UtcNow - locAt) > LOC_TTL`（900）—— 于是失败一次要等 600+900=1500 秒（约 25 分钟）才重试，而不是设计里的 `LOC_RETRY` = 300 秒（`wxmon.log` 12-07 22:10:27 → 22:35:28 正好 1501s）。后果：系统定位 + 两家反查偶发全失手后，城市名最多停留在 IP 英文名（如 `Shazui` / `Beijing`）约 25 分钟而非 5 分钟（天气/温度不受影响）。判据：①静态 —— 失败分支（锚点：下一行是 `loc: resolve failed, keep`）里重算 `$locAt` 的那一行必须存在，且不许再是原来的正向 `$LOC_TTL - $LOC_RETRY`；②活体 —— 把 `AddSeconds(...)` 实参抽出来代入 `LOC_TTL`/`LOC_RETRY` 真求值，再按主循环判据模拟：偏移必须为负、重试窗口 `ttl+off` 不超过 `LOC_RETRY` 且 > 0（不能靠「推到过去很远」让判据恒成立）；三变异（回退正向 / 偏移 -900 / 偏移 -300）全中（2026-12-29） |
+| STA-027 | **启动解析失败退回缓存：重试按 LOC_RETRY，且不再补打一行成功日志**：12-29 修 §8-68 只改了主循环失败分支；启动路径 `wxmon.ps1` 在 `Resolve-Loc` 失败、退回 `wx-loc.json` 缓存时还有两处 —— ①`$locAt` 仍是 `UtcNow`，要等满 `LOC_TTL`=900 秒才重试，而不是 `LOC_RETRY`=300 秒；②退回缓存后 `$loc` 非空，接着掉进「解析成功」的 `else`，多打一行 `loc: <城市> (lat,lon) via <源>`，与上一行 `using cache` 自相矛盾（看日志的人会以为这次真解析成功了）。判据：①静态 —— 缓存分支里重算 `$locAt` 的 `AddSeconds(...)` 实参（锚点：`using cache` 日志）代入常量求值必须为负偏移、重试窗口 `ttl+off` ≤ `LOC_RETRY` 且 > 0；成功分支必须由 `elseif ($locFresh)` 闸住、`$locFresh = [bool]$loc` 存在；②活体 —— 把启动段整段取出来用桩函数跑三形态：解析失败退回缓存（恰好一行 `using cache`、无成功日志、`Save-Loc` 一次、重试窗口约 300 秒）/ 解析成功（一行 `loc: 广州 … via windows+nominatim`、`$locAt` 为本次时刻）/ 全失败退回默认（一行 `using default`、`$locAt` 保持 `MinValue` 立刻重试）；四变异（回退旧代码 / `elseif`→`else` / 偏移 `-900` / 删 `Save-Loc`）全中（2026-12-30） |
 
 ### 20-contract · 契约一致性（30 条）
 | 编号 | 查什么 |
@@ -229,7 +230,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1 -Intrusive
 | DAT-008 | **待办生成物整份替换**：`SyncTodoFile` 不许「先 `FileDelete(TODO_JS)` 再 `FileAppend`」（删成功后有「文件不存在」空窗，壁纸 10 秒热加载会读到空面板；删失败则追加在旧内容后面，每次同步再叠一份 `__TODO_TS`，只增不减且 `node --check` 照样过）；必须走 `WriteFileAtomic`（tmp + `FileMove`，`UTF-8-RAW` 与代理侧一致）。活体看真实 `todo-data.js` 是否只有 1 份定义（2026-11-10 修） |
 | DAT-009 | **图标重建失败时不毁旧图标**：在临时副本上把 `Add-Type` 换成必抛异常，验证「非 0 退出 + 旧图标原样保留 + `icons.new-*` 暂存目录清理干净 + stderr 有 `add-type` 提示」。判据用 `ProcessStartInfo` 起子进程（本机 PS 5.1 的 `Start-Process -RedirectStandard*` 有 bug，会以「测试手法坏了」的形状假红，2026-11-15 修） |
 
-合计 130 条。
+合计 131 条。
 
 ---
 
